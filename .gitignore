@@ -1,0 +1,38 @@
+# ============ 协议内容(不上传) ============
+# 真实雷达协议表 / 由其解析生成的 lua 与规范化 JSON，均属协议内容，一律不入库。
+examples/protocols/*
+examples/output/*
+!examples/protocols/.gitkeep
+!examples/output/.gitkeep
+
+# 任意位置的协议表与产物(以防误放到仓库其它目录)
+*.xlsx
+*.xls
+*.csv
+*.lua
+*.norm.json
+
+# ============ 敏感信息 ============
+.env
+*.key
+secrets*
+
+# ============ 构建产物 / 打包 ============
+build/
+dist/
+*.spec
+*.pyc
+
+# ============ Python 缓存 / 虚拟环境 ============
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+env/
+*.egg-info/
+
+# ============ 编辑器 / 系统 ============
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
