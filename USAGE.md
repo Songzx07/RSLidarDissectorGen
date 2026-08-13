@@ -122,7 +122,7 @@ set LIDAR_LLM_BASE=https://open.bigmodel.cn/api/paas/v4
 4. 打开雷达 pcap：
    - 若端口匹配默认（6699/7788），自动解析；
    - 否则右键报文 `Decode As...`，选择对应 Proto。
-   - 帧头魔数会被 heuristic 自动识别，通常无需手动指定。
+   - 帧头字段会被 heuristic 自动识别，通常无需手动指定。
 
 ---
 

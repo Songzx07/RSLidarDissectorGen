@@ -9,7 +9,7 @@
 特点：
     - 不再在 py 内部预设 CONFIG，改为运行时传入表格路径。
     - 列布局(字段名列/长度列/说明列/数据起始行)自动推断。
-    - 帧头魔数自动从首个字段的说明中提取，实现【端口无关】的启发式识别。
+    - 帧头字段自动从首个字段的说明中提取，实现【端口无关】的启发式识别。
     - 线性字段表逐行读取(MSOP/DIFOP 均按线性表处理，含重复 block 的表一笔带过)。
 
 运行：
@@ -156,6 +156,11 @@ def enum_to_lua(enum):
     return '{ ' + ', '.join(parts) + ' }'
 
 
+def bits_mask(hi, lo):
+    """由高/低位下标(含端点, 0 为最低位)计算掩码整数。如 hi=3,lo=0 -> 0xF。"""
+    return ((1 << (hi - lo + 1)) - 1) << lo
+
+
 # 英文缩写字段名 -> 中文，覆盖常见 MSOP/DIFOP 字段。命中则显示中文，未命中保留原名。
 # 键统一小写匹配。可持续补充以复用到后续雷达。
 _ZH_NAME = {
@@ -219,6 +224,8 @@ class LuaBuilder:
         注册一个 ProtoField，返回其变量名与类型。
         标题仅使用字段名(不拼备注)；若 desc 能解析出枚举，则为整型字段挂 valuestring。
         meta(来自规范JSON)可显式覆盖: type/enum/zh。缺省则回退启发式(guess_type/parse_enum)。
+        若 meta.bits 存在(整型字段的位域定义)，同时注册各位域子 ProtoField，
+        返回值第三项为位域子字段列表 [(var, hi, lo), ...]，供 build_dissector 挂到字段子树。
         """
         meta = meta or {}
         sid = '%s_f%03d' % (self.proto_abbr, self._n)
@@ -231,9 +238,12 @@ class LuaBuilder:
         disp = meta.get('zh') or zh_name(name)
         label = lua_str(disp)
         abbr = '%s.f%03d' % (self.proto_abbr, self._n - 1)
-        # 枚举：优先 meta.enum(dict)，否则从 desc 解析(仅整型)。
+        # 位域：仅整型字段生效。给了 bits 就不再解析字段级枚举(二者互斥)。
+        bit_fields = self._add_bits(sid, abbr, t, base, meta.get('bits')) \
+            if t in ('uint8', 'uint16', 'uint32') else []
+        # 枚举：优先 meta.enum(dict)，否则从 desc 解析(仅整型)。有 bits 时跳过。
         enum = None
-        if t in ('uint8', 'uint16', 'uint32'):
+        if t in ('uint8', 'uint16', 'uint32') and not bit_fields:
             if isinstance(meta.get('enum'), dict) and meta['enum']:
                 enum = {str(k): str(v) for k, v in meta['enum'].items()}
             else:
@@ -251,7 +261,37 @@ class LuaBuilder:
             decl = 'local pf_%s = ProtoField.%s("%s", "%s", %s)' % (sid, t, abbr, label, base)
         self.pf_decls.append(decl)
         self.pf_names.append('pf_' + sid)
-        return 'pf_' + sid, t
+        return 'pf_' + sid, t, bit_fields
+
+    def _add_bits(self, parent_sid, parent_abbr, t, base, bits):
+        """为父整型字段的每个位域注册子 ProtoField(带 mask)。
+        返回 [(var, hi, lo), ...]；bits 非法/为空返回 []。子字段类型与父同(整型)。"""
+        if not isinstance(bits, list) or not bits:
+            return []
+        out = []
+        for bi, b in enumerate(bits):
+            if not isinstance(b, dict):
+                continue
+            hi, lo = b.get('hi'), b.get('lo')
+            if not isinstance(hi, int) or not isinstance(lo, int) or lo > hi or lo < 0:
+                continue
+            bsid = '%s_b%02d' % (parent_sid, bi)
+            babbr = '%s.b%02d' % (parent_abbr, bi)
+            zh = b.get('zh') or ('bit%d' % lo if hi == lo else 'bit[%d:%d]' % (hi, lo))
+            blabel = lua_str(str(zh))
+            mask = '0x%X' % bits_mask(hi, lo)
+            benum = b.get('enum')
+            if isinstance(benum, dict) and benum:
+                emap = {str(k): str(v) for k, v in benum.items()}
+                decl = 'local pf_%s = ProtoField.%s("%s", "%s", %s, %s, %s)' % (
+                    bsid, t, babbr, blabel, base, enum_to_lua(emap), mask)
+            else:
+                decl = 'local pf_%s = ProtoField.%s("%s", "%s", %s, nil, %s)' % (
+                    bsid, t, babbr, blabel, base, mask)
+            self.pf_decls.append(decl)
+            self.pf_names.append('pf_' + bsid)
+            out.append(('pf_' + bsid, hi, lo))
+        return out
 
     def fields_reg_line(self):
         return '%s.fields = { %s }' % (self.proto_var, ', '.join(self.pf_names))
@@ -415,9 +455,9 @@ def detect_columns(rows):
     return best
 
 
-# ---------------------- 帧头魔数自动提取 ----------------------
+# ---------------------- 帧头字段自动提取 ----------------------
 
-# 魔数候选模式(按优先级)：
+# 字段候选模式(按优先级)：
 #  1) 多个 0x 前缀字节：0xA5 0xFF 0x00 0x5A ...
 #  2) 单个 0x 前缀长串：0x55AA055A
 #  3) 空格/下划线分隔成组字节：A5 FF 00 5A  或  a5_ff_00_5a
@@ -437,7 +477,7 @@ def _hex_run_to_bytes(run):
 
 
 def _parse_magic_from_text(desc):
-    """从一段文本里按精确模式提取魔数字节列表；抓不到返回 None。"""
+    """从一段文本里按精确模式提取字段字节列表；抓不到返回 None。"""
     m = _MAGIC_0X_MULTI.search(desc)
     if m:
         bytes_hex = re.findall(r'0x([0-9a-fA-F]{2})', m.group(1))
@@ -457,7 +497,7 @@ def _parse_magic_from_text(desc):
 
 def extract_magic(rows, cols):
     """
-    从数据首行(通常是帧头)的说明列里提取魔数字节列表。抓不到返回 None。
+    从数据首行(通常是帧头)的说明列里提取字段字节列表。抓不到返回 None。
     """
     desc_col = cols.get('desc_col')
     if desc_col is None:
@@ -593,8 +633,8 @@ def build_dissector(lb, fields, total_len, proto_label):
         elif role == 'block' or (not role and _is_block(name, length)):
             kinds.append(('block', None))
         else:
-            var, _ = lb.add_field(name, length, desc, meta)
-            kinds.append(('normal', var))
+            var, _, bit_fields = lb.add_field(name, length, desc, meta)
+            kinds.append(('normal', (var, bit_fields)))
 
     lines = []
     lines.append('function %s.dissector(buf, pinfo, tree)' % lb.proto_var)
@@ -620,7 +660,21 @@ def build_dissector(lb, fields, total_len, proto_label):
             lines.append('        t:add(%s, buf(%d, %d), "%s (%d bytes)")'
                          % (lb.proto_var, off, length, lua_str(disp), length))
         else:
-            lines.append('        t:add(%s, buf(%d, %d))' % (var, off, length))
+            var, bit_fields = var
+            formula = meta.get('formula')
+            if bit_fields:
+                # 有位域：父字段作为子树标题，逐位挂子字段(mask 已在 ProtoField 声明)。
+                lines.append('        local bt = t:add(%s, buf(%d, %d))' % (var, off, length))
+                if formula:
+                    lines.append('        bt:append_text(" [%s]")' % lua_str(str(formula)))
+                for bvar, _hi, _lo in bit_fields:
+                    lines.append('        bt:add(%s, buf(%d, %d))' % (bvar, off, length))
+            elif formula:
+                # 有换算公式：把公式原文附在字段值后展示(仅提示，不代算)。
+                lines.append('        t:add(%s, buf(%d, %d)):append_text(" [%s]")'
+                             % (var, off, length, lua_str(str(formula))))
+            else:
+                lines.append('        t:add(%s, buf(%d, %d))' % (var, off, length))
         lines.append('    end')
     lines.append('    return len')
     lines.append('end')
@@ -651,7 +705,7 @@ def _packet_dict(name, fields, total_len, magic, default_port):
     for f in fields:
         off, length, fname, desc, meta = _field_parts(f)
         item = {'offset': off, 'len': length, 'name': fname, 'desc': desc}
-        for k in ('role', 'type', 'enum', 'zh'):
+        for k in ('role', 'type', 'enum', 'zh', 'bits', 'formula'):
             if meta.get(k):
                 item[k] = meta[k]
         fs.append(item)
@@ -669,7 +723,7 @@ def _packet_fields(pkt):
     out = []
     for fld in pkt.get('fields', []):
         meta = {}
-        for k in ('role', 'type', 'enum', 'zh'):
+        for k in ('role', 'type', 'enum', 'zh', 'bits', 'formula'):
             if fld.get(k) is not None:
                 meta[k] = fld[k]
         out.append((int(fld['offset']), int(fld['len']),
@@ -770,7 +824,7 @@ def validate_norm(doc):
     规范化文档校验护栏(拦 LLM 幻觉 / 结构错误)。返回 (errors, warnings)。
     - 结构: protocol/packets/字段必备键
     - 长度自洽: 相邻字段 offset 连续；Σlen 与 total_len 一致(允许尾部变长 block)
-    - 魔数: 若给出必须是偶数位十六进制
+    - 字段: 若给出必须是偶数位十六进制
     """
     errors, warnings = [], []
     if not isinstance(doc, dict) or 'packets' not in doc:
@@ -801,6 +855,29 @@ def validate_norm(doc):
                     warnings.append('%s offset 不连续: 期望 %d 实得 %d' % (ftag, cursor, off))
                 cursor = off + ln
                 acc += ln
+            # bits(位域)校验：结构合法且 hi/lo 落在 [0, len*8-1]。非法则报错拦截。
+            bits = fld.get('bits')
+            if bits is not None:
+                if not isinstance(bits, list) or not bits:
+                    errors.append('%s bits 必须为非空数组' % ftag)
+                elif not isinstance(ln, int):
+                    errors.append('%s 有 bits 但字段 len 非整数' % ftag)
+                else:
+                    nbits = ln * 8
+                    for bi, b in enumerate(bits):
+                        btag = '%s.bit[%d]' % (ftag, bi)
+                        if not isinstance(b, dict):
+                            errors.append('%s 位域项须为对象' % btag)
+                            continue
+                        hi, lo = b.get('hi'), b.get('lo')
+                        if not isinstance(hi, int) or not isinstance(lo, int):
+                            errors.append('%s 缺少整数 hi/lo' % btag)
+                            continue
+                        if lo > hi:
+                            errors.append('%s lo(%d) > hi(%d)' % (btag, lo, hi))
+                        if lo < 0 or hi >= nbits:
+                            errors.append('%s 位下标越界: [%d:%d] 超出 0..%d'
+                                          % (btag, hi, lo, nbits - 1))
         tl = pkt.get('total_len')
         if isinstance(tl, int) and cursor is not None and cursor > tl:
             errors.append('%s 字段末尾 %d 超过 total_len %d' % (tag, cursor, tl))
@@ -914,7 +991,7 @@ def render_lua(doc, output, port):
     print('协议:', proto_name, '(%d 个包)' % len(packets))
     for s in stats:
         magic_str = ('0x' + ''.join('%02X' % x for x in s['magic'])) if s['magic'] else '(未识别)'
-        print('  [%s] 字段:%d 总长:%d 魔数:%s 端口:%s'
+        print('  [%s] 字段:%d 总长:%d 包头:%s 端口:%s'
               % (s['sub'], s['fields'], s['total_len'], magic_str, s['port'] or '无'))
     print('WROTE', output, len(text), 'bytes')
 
@@ -943,10 +1020,12 @@ def generate(input_path, output, proto_name, port, llm_mode='auto', norm_out=Non
                 print('确定性解析校验未过，尝试 LLM 规范化...')
                 doc = normalize_with_llm(input_path, tables, proto_name)
 
+    print('边界自愈中…', flush=True)
     fixes = autofix_norm(doc)
     for fx in fixes:
         print('  [autofix]', fx)
 
+    print('校验规范化文档中…', flush=True)
     errors, warnings = validate_norm(doc)
     for w in warnings:
         print('  [warn]', w)
@@ -960,6 +1039,7 @@ def generate(input_path, output, proto_name, port, llm_mode='auto', norm_out=Non
             json.dump(doc, f, ensure_ascii=False, indent=2)
         print('WROTE', norm_out, '(规范化中间文档)')
 
+    print('生成 Lua 插件中…', flush=True)
     render_lua(doc, output, port)
 
 
@@ -981,7 +1061,7 @@ _LLM_SYSTEM_PROMPT = """你是雷达通信协议解析专家。任务：把用�
 - 雷达 UDP 报文分两类：MSOP(点云数据包，默认端口 6699) 与 DIFOP(设备信息包，默认端口 7788)。
 - MSOP 结构通常为：Header(帧头/时间戳/型号等) + 多个重复的 Data Block(点云数据，占绝大部分字节) + Tail(尾部/CRC)。Data Block 内部是逐点/逐通道的重复结构。
 - DIFOP 是一张较长的线性字段表(电机、以太网、序列号、电压电流温度监控、故障码等)。
-- 帧头(pkt_head/header/DIFOP帧头/StatusHdr 等)通常给出十六进制魔数，如 0x55AA055A 或 "0xA5 0xFF 0x00 0x5A ..."。
+- 帧头(pkt_head/header/DIFOP帧头/StatusHdr 等)通常给出十六进制字段，如 0x55AA055A 或 "0xA5 0xFF 0x00 0x5A ..."。
 
 # 输出 JSON Schema
 {
@@ -991,7 +1071,7 @@ _LLM_SYSTEM_PROMPT = """你是雷达通信协议解析专家。任务：把用�
       "name": "包名(如 MSOP / DIFOP / DIFOP_1，同一协议内唯一)",
       "total_len": 整数(该包总字节数),
       "default_port": 整数(MSOP填6699, DIFOP填7788, 其它未知填0),
-      "magic": "帧头魔数的连续十六进制字符串(如 55aa055a)；无魔数填 null",
+      "magic": "帧头字段的连续十六进制字符串(如 55aa055a)；无字段填 null",
       "fields": [
         {
           "offset": 整数(相对包首字节偏移),
@@ -1001,7 +1081,9 @@ _LLM_SYSTEM_PROMPT = """你是雷达通信协议解析专家。任务：把用�
           "desc": "原始说明(可空)",
           "role": "magic|timestamp|reserved|block|normal 之一",
           "type": "uint|int|float|ipv4|ether|bytes 之一",
-          "enum": {"键":"含义"} 或省略
+          "enum": {"键":"含义"} 或省略,
+          "bits": [ {"hi":整数, "lo":整数, "zh":"该位域中文名", "enum":{"键":"含义"} 或省略} ] 或省略,
+          "formula": "该字段的换算公式原文(如 电压=Data/100 V)，无则省略"
         }
       ]
     }
@@ -1014,7 +1096,7 @@ _LLM_SYSTEM_PROMPT = """你是雷达通信协议解析专家。任务：把用�
 3. 一个 sheet 内若含多张相互独立的报文子表(例如两张不同长度的 DIFOP，各自带独立表头/段标题)，拆成【多个】packet，name 用其段标题(如 DIFOP_1、DIFOP_2)。
 4. offset：表格有偏移列就用它；没有就从 0 开始按 len 累加。字段必须按 offset 升序、连续、不重叠、不越界(末尾<=total_len；尾部变长 block 可使 Σlen 接近 total_len)。
 5. role 判定：
-   - 帧头/同步字 → magic，并把魔数填到 packet.magic。
+   - 帧头/同步字 → magic，并把字段填到 packet.magic。
    - 名字或说明含 timestamp/时间戳、且>=8字节 → timestamp。
    - 名字含 REV/预留/保留 → reserved。
    - 点云数据块/大段重复数据(通常>=64字节) → block。
@@ -1023,7 +1105,14 @@ _LLM_SYSTEM_PROMPT = """你是雷达通信协议解析专家。任务：把用�
 7. enum：当说明里给出“键:含义”映射(如 “1:48线 2:96线” 或 “0:off 1:on”)时填入 enum(键为字符串)。仅整型字段可带 enum。纯粹的字节位置说明(如 “16:0(dist);1(Hist)”)不是枚举，忽略。
 8. zh 必填：把英文/缩写字段名翻成简洁中文(如 lidar_type→雷达类型, temperature→温度, motor_speed→电机转速)。已是中文则原样。
 9. magic 只保留十六进制数字(去掉 0x、空格、下划线)，如 "0xA5 0xFF 0x00 0x5A" → "a5ff005a"。
-10. 数值一律用整数类型，不要字符串包裹数字。只输出一个 JSON 对象。"""
+10. 数值一律用整数类型，不要字符串包裹数字。只输出一个 JSON 对象。
+11. bits(位域展开，DIFOP 状态字/故障码/使能标志尤其常见)：当整型字段(type=uint/int, len<=4)的说明按“位”给出含义时，把每个位/位段填入 bits 数组：
+    - 识别写法：“bit0:电机故障 bit1:激光故障”、“b7~b4:通道号”、“[7:4]:xxx [3:0]:yyy”、“第0位:xxx 第1~2位:yyy”等。
+    - hi/lo 为该位段的高/低位下标(单个位则 hi==lo)，下标以 0 为最低位；范围须落在 [0, len*8-1] 内。
+    - 每个位域给简洁中文 zh；若该位段还带取值含义(如 “0:正常 1:故障”)则填该位域自己的 enum。
+    - 单个 bit 若仅是开关(如 “1:故障/0:正常”)也可省略 enum，只给 zh。
+    - bits 与字段级 enum 互斥：给了 bits 就不要再给整字段 enum。纯字节位置说明(如 “16:0(dist);1(Hist)”)不是位域，忽略。
+12. formula(换算公式，电压/电流/温度/转速等监控量尤其常见)：当字段说明里给出把原始寄存器值换算成物理量的公式(如 “电压=Data/100 V”、“电流值=Data*0.01A”、“温度=Data-40 ℃”、“单位:0.01V”)时，把该公式原文提取为 formula 字符串(尽量精简、保留单位)。仅作展示用，不要在 JSON 里替用户计算。无换算说明则省略该键。"""
 
 _LLM_USER_TMPL = """协议名：{proto}
 
@@ -1038,10 +1127,13 @@ def _llm_chat(client, messages):
     delay = 5
     for i in range(1, _LLM_OVERLOAD_RETRY + 1):
         try:
+            print('  正在连接大模型(%s)…' % _LLM_MODEL, flush=True)
+            print('  已连接，等待模型返回(数据较大约需数十秒)…', flush=True)
             resp = client.chat.completions.create(
                 model=_LLM_MODEL, messages=messages, temperature=0,
                 max_tokens=_LLM_MAX_TOKENS, timeout=180,
                 extra_body={'thinking': {'type': 'disabled'}})
+            print('  已收到模型响应。', flush=True)
             return resp.choices[0].message.content or ''
         except Exception as e:
             msg = str(e)
@@ -1050,7 +1142,7 @@ def _llm_chat(client, messages):
             if not transient or i == _LLM_OVERLOAD_RETRY:
                 raise
             print('  服务器繁忙(%s)，%d 秒后重试(%d/%d)...'
-                  % (msg[:40], delay, i, _LLM_OVERLOAD_RETRY))
+                  % (msg[:40], delay, i, _LLM_OVERLOAD_RETRY), flush=True)
             time.sleep(delay)
             delay = min(delay * 2, 40)
     return ''
@@ -1079,8 +1171,9 @@ def normalize_with_llm(input_path, tables, proto_name):
 
     last_err = None
     for attempt in range(1, _LLM_MAX_RETRY + 1):
-        print('LLM 规范化中(第 %d 次)...' % attempt)
+        print('LLM 规范化中(第 %d 次)...' % attempt, flush=True)
         content = _llm_chat(client, messages)
+        print('  解析模型响应中…', flush=True)
         doc = _extract_json(content)
         if doc is None:
             last_err = '模型未返回可解析 JSON'
