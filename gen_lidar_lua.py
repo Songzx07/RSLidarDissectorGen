@@ -988,12 +988,12 @@ def render_lua(doc, output, port):
     with open(output, 'w', encoding='utf-8') as f:
         f.write(text)
 
-    print('协议:', proto_name, '(%d 个包)' % len(packets))
+    print('解析完成 →', proto_name, '(共 %d 个数据包)' % len(packets))
     for s in stats:
         magic_str = ('0x' + ''.join('%02X' % x for x in s['magic'])) if s['magic'] else '(未识别)'
         print('  [%s] 字段:%d 总长:%d 包头:%s 端口:%s'
               % (s['sub'], s['fields'], s['total_len'], magic_str, s['port'] or '无'))
-    print('WROTE', output, len(text), 'bytes')
+    print('已生成 Lua 插件:', output, '(%d 字节)' % len(text))
 
 
 def generate(input_path, output, proto_name, port, llm_mode='auto', norm_out=None):
@@ -1020,12 +1020,12 @@ def generate(input_path, output, proto_name, port, llm_mode='auto', norm_out=Non
                 print('确定性解析校验未过，尝试 LLM 规范化...')
                 doc = normalize_with_llm(input_path, tables, proto_name)
 
-    print('边界自愈中…', flush=True)
+    print('正在检查并修正字段边界…', flush=True)
     fixes = autofix_norm(doc)
     for fx in fixes:
         print('  [autofix]', fx)
 
-    print('校验规范化文档中…', flush=True)
+    print('正在核对字段是否完整、有无冲突…', flush=True)
     errors, warnings = validate_norm(doc)
     for w in warnings:
         print('  [warn]', w)
@@ -1037,9 +1037,9 @@ def generate(input_path, output, proto_name, port, llm_mode='auto', norm_out=Non
     if norm_out:
         with open(norm_out, 'w', encoding='utf-8') as f:
             json.dump(doc, f, ensure_ascii=False, indent=2)
-        print('WROTE', norm_out, '(规范化中间文档)')
+        print('已保存字段清单(JSON):', norm_out)
 
-    print('生成 Lua 插件中…', flush=True)
+    print('正在生成 Lua 插件…', flush=True)
     render_lua(doc, output, port)
 
 
@@ -1127,13 +1127,13 @@ def _llm_chat(client, messages):
     delay = 5
     for i in range(1, _LLM_OVERLOAD_RETRY + 1):
         try:
-            print('  正在连接大模型(%s)…' % _LLM_MODEL, flush=True)
-            print('  已连接，等待模型返回(数据较大约需数十秒)…', flush=True)
+            print('  正在连接 AI(%s)…' % _LLM_MODEL, flush=True)
+            print('  已连接，正在等待 AI 分析表格(内容较多，约需数十秒)…', flush=True)
             resp = client.chat.completions.create(
                 model=_LLM_MODEL, messages=messages, temperature=0,
                 max_tokens=_LLM_MAX_TOKENS, timeout=180,
                 extra_body={'thinking': {'type': 'disabled'}})
-            print('  已收到模型响应。', flush=True)
+            print('  AI 已返回结果。', flush=True)
             return resp.choices[0].message.content or ''
         except Exception as e:
             msg = str(e)
@@ -1141,7 +1141,7 @@ def _llm_chat(client, messages):
                                                'overload', '502', '503', '504'))
             if not transient or i == _LLM_OVERLOAD_RETRY:
                 raise
-            print('  服务器繁忙(%s)，%d 秒后重试(%d/%d)...'
+            print('  AI 服务器正忙(%s)，%d 秒后自动重试(第 %d/%d 次)…'
                   % (msg[:40], delay, i, _LLM_OVERLOAD_RETRY), flush=True)
             time.sleep(delay)
             delay = min(delay * 2, 40)
@@ -1171,9 +1171,9 @@ def normalize_with_llm(input_path, tables, proto_name):
 
     last_err = None
     for attempt in range(1, _LLM_MAX_RETRY + 1):
-        print('LLM 规范化中(第 %d 次)...' % attempt, flush=True)
+        print('正在用 AI 读懂协议表(第 %d 次尝试)…' % attempt, flush=True)
         content = _llm_chat(client, messages)
-        print('  解析模型响应中…', flush=True)
+        print('  正在整理 AI 返回的字段…', flush=True)
         doc = _extract_json(content)
         if doc is None:
             last_err = '模型未返回可解析 JSON'

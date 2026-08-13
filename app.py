@@ -18,7 +18,6 @@ RSLidarDissectorGen · Web 版 (Gradio)
 """
 import os
 import sys
-import time
 import queue
 import threading
 import tempfile
@@ -56,25 +55,25 @@ def _default_name(path):
 def _stage_for(line):
     """从日志关键字推断当前阶段(与 GUI 的 _stage_for 保持同一套措辞)。"""
     low = line.lower()
-    if '429' in line or 'rate limit' in low or '重试' in line:
-        return 'LLM 服务器繁忙，重试中…'
-    if '已收到模型响应' in line:
-        return '已收到响应，规范化中…'
-    if '等待模型返回' in line:
-        return '等待模型返回…'
-    if '正在连接大模型' in line:
-        return '正在连接大模型…'
-    if 'llm 规范化中' in low:
-        return 'LLM 规范化中…'
-    if '解析模型响应' in line:
-        return '解析模型响应…'
-    if '边界自愈' in line or '[autofix]' in low:
-        return '边界自愈中…'
-    if '校验规范化文档' in line or '[warn]' in low:
-        return '校验中…'
-    if '生成 lua 插件' in low:
-        return '生成 Lua 插件中…'
-    if low.startswith('wrote') and low.endswith('bytes'):
+    if '429' in line or 'rate limit' in low or '正忙' in line or '重试' in line:
+        return 'AI 服务器有点忙，正在自动重试…'
+    if 'ai 已返回' in low:
+        return 'AI 已返回，正在整理…'
+    if '正在等待 ai' in low or '等待 ai' in low:
+        return '正在等待 AI 分析…'
+    if '正在连接 ai' in low:
+        return '正在连接 AI…'
+    if '读懂协议表' in line:
+        return '正在用 AI 读懂协议表…'
+    if '整理 ai 返回' in low:
+        return '正在整理字段…'
+    if '检查并修正字段边界' in line or '[autofix]' in low:
+        return '正在检查字段边界…'
+    if '核对字段' in line or '[warn]' in low:
+        return '正在核对字段…'
+    if '正在生成 lua' in low:
+        return '正在生成 Lua 插件…'
+    if line.startswith('已生成 Lua 插件'):
         return '完成 ✓'
     return None
 
@@ -131,17 +130,19 @@ def generate(file_obj, proto_name, export_norm):
 
     threading.Thread(target=_pump, daemon=True).start()
 
-    start = time.time()
+    beats = 0
     done = False
     while not done:
         try:
-            line = q.get(timeout=3)
+            line = q.get(timeout=2)
         except queue.Empty:
-            # 心跳: 保持连接活跃，并显示已等待时长。
-            waited = int(time.time() - start)
-            beat = stage if not stage.endswith('…') else stage[:-1]
-            yield (_status_html('%s(已等待 %ds)' % (beat, waited), 'run'),
-                   '\n'.join(lines) + ('\n  … 处理中，已等待 %ds' % waited), None, None)
+            # 心跳: 每 2s 发一次以保活连接; 状态用滚动省略号，不污染日志区，
+            # 避免生硬的秒数跳动。
+            beats += 1
+            dots = '.' * (beats % 4)
+            base = stage[:-1] if stage.endswith('…') else stage
+            yield (_status_html('%s%s' % (base, dots), 'run'),
+                   '\n'.join(lines), None, None)
             continue
         if line is None:
             done = True
@@ -216,6 +217,14 @@ input[type=checkbox]:checked {accent-color:%(TEAL)s !important;}
     font-size:12.5px !important; border:1px solid %(BORDER)s !important;
     border-radius:8px !important; line-height:1.5 !important;}
 #rs-log label span {color:%(ACCENT)s !important; letter-spacing:1px;}
+
+/* 强制主区左右两栏横排，不因窄宽度而竖排堆叠；顶端对齐，避免矮栏被撑高 */
+#rs-main {flex-wrap: nowrap !important; gap: 18px !important; align-items: flex-start !important;}
+#rs-main > * {flex: 1 1 0 !important; min-width: 0 !important;}
+/* 生成按钮不被拉伸过高 */
+#rs-gen {margin-top: 12px !important; padding: 12px 0 !important;}
+/* 产物文件框限高，避免右栏被撑得过长 */
+#rs-out .file-preview, #rs-out .wrap {min-height: 70px !important;}
 """ % dict(BG=BG, BG2=BG2, CARD=CARD, CARD_HI=CARD_HI, ACCENT=ACCENT,
            ACCENT_ACT=ACCENT_ACT, TEAL=TEAL, FG=FG, SUBFG=SUBFG, MUTED=MUTED,
            BORDER=BORDER, LOG_BG=LOG_BG, LOG_FG=LOG_FG)
@@ -226,13 +235,13 @@ def build_ui():
         body_background_fill=BG, block_background_fill=CARD,
         block_border_color=BORDER, body_text_color=FG,
         input_background_fill=CARD_HI)
-    with gr.Blocks(title='RSLidar Dissector Forge', theme=theme, css=_CSS) as demo:
+    with gr.Blocks(title='雷达协议 Lua 生成器', theme=theme, css=_CSS) as demo:
         with gr.Column(elem_id='rs-head'):
-            gr.HTML('<h1><span class="rd">◤ RSLIDAR</span> Dissector Forge</h1>')
+            gr.HTML('<h1><span class="rd">◤</span> 雷达协议 Lua 生成器</h1>')
             gr.Markdown('上传速腾雷达协议表(MSOP/DIFOP) → 一键生成 Wireshark Lua 插件。'
                         '支持 `.xlsx / .csv / 规范化 .json`。', elem_id='rs-sub')
 
-        with gr.Row(equal_height=True):
+        with gr.Row(equal_height=True, elem_id='rs-main'):
             # 左: 参数区
             with gr.Column(scale=5):
                 with gr.Column(elem_classes='rs-card'):
@@ -246,7 +255,7 @@ def build_ui():
             # 右: 状态 + 产物
             with gr.Column(scale=5):
                 status = gr.HTML(_status_html('就绪', 'idle'))
-                with gr.Column(elem_classes='rs-card'):
+                with gr.Column(elem_classes='rs-card', elem_id='rs-out'):
                     out_lua = gr.File(label='生成的 Lua 插件')
                     out_norm = gr.File(label='规范化 JSON(可选)')
 

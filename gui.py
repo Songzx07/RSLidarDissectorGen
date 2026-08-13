@@ -416,25 +416,25 @@ class App:
         """从日志关键字推断当前阶段文字，用于右下角状态显示。无匹配返回 None。"""
         low = line.lower()
         # 顺序即递进阶段，命中最具体的先返回
-        if '服务器繁忙' in line or '重试' in line or '429' in line:
-            return 'LLM 服务器繁忙，重试中…'
-        if '已收到模型响应' in line:
-            return '已收到响应，规范化中…'
-        if '等待模型返回' in line:
-            return '等待模型返回…'
-        if '正在连接大模型' in line:
-            return '正在连接大模型…'
-        if 'llm 规范化中' in low:
-            return 'LLM 规范化中…'
-        if '解析模型响应' in line:
-            return '解析模型响应…'
-        if '边界自愈' in line or '[autofix]' in low:
-            return '边界自愈中…'
-        if '校验规范化文档' in line or '[warn]' in low:
-            return '校验中…'
-        if '生成 lua 插件' in low:
-            return '生成 Lua 插件中…'
-        if low.startswith('wrote') and low.endswith('bytes'):
+        if '正忙' in line or '服务器繁忙' in line or '重试' in line or '429' in line:
+            return 'AI 服务器有点忙，正在自动重试…'
+        if 'ai 已返回' in low:
+            return 'AI 已返回，正在整理…'
+        if '正在等待 ai' in low or '等待 ai' in low:
+            return '正在等待 AI 分析…'
+        if '正在连接 ai' in low:
+            return '正在连接 AI…'
+        if '读懂协议表' in line:
+            return '正在用 AI 读懂协议表…'
+        if '整理 ai 返回' in low:
+            return '正在整理字段…'
+        if '检查并修正字段边界' in line or '[autofix]' in low:
+            return '正在检查字段边界…'
+        if '核对字段' in line or '[warn]' in low:
+            return '正在核对字段…'
+        if '正在生成 lua' in low:
+            return '正在生成 Lua 插件…'
+        if line.startswith('已生成 Lua 插件'):
             return '完成 ✓'
         return None
 
@@ -447,7 +447,7 @@ class App:
             return 'warn'
         if '[autofix]' in low:
             return 'fix'
-        if 'lua ok' in low or 'wrote' in low or '协议:' in line:
+        if 'lua ok' in low or '已生成 lua' in line or '解析完成' in line:
             return 'ok'
         return None
 
