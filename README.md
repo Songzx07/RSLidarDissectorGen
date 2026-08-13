@@ -1,3 +1,14 @@
+---
+title: RSLidar Dissector Forge
+emoji: 🛰️
+colorFrom: red
+colorTo: gray
+sdk: gradio
+sdk_version: 6.22.0
+app_file: app.py
+pinned: false
+---
+
 # RS-Lidar Dissector Generator
 
 把**任意格式**的雷达协议表格（xlsx / csv）一键转换成 **Wireshark Lua dissector 插件**，
