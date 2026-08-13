@@ -170,7 +170,8 @@ def generate(file_obj, proto_name, export_norm):
 
 _CSS = """
 :root {--rs-accent:%(ACCENT)s; --rs-teal:%(TEAL)s;}
-.gradio-container {max-width: 1080px !important; margin: auto !important;
+.gradio-container {max-width: 1600px !important; width: 96%% !important;
+    margin: 0 auto !important; padding: 8px 24px 24px !important;
     background: %(BG)s !important; color: %(FG)s !important;
     font-family: 'Segoe UI','PingFang SC','Microsoft YaHei',sans-serif !important;}
 footer {display:none !important;}
@@ -218,13 +219,18 @@ input[type=checkbox]:checked {accent-color:%(TEAL)s !important;}
     border-radius:8px !important; line-height:1.5 !important;}
 #rs-log label span {color:%(ACCENT)s !important; letter-spacing:1px;}
 
-/* 强制主区左右两栏横排，不因窄宽度而竖排堆叠；顶端对齐，避免矮栏被撑高 */
-#rs-main {flex-wrap: nowrap !important; gap: 18px !important; align-items: flex-start !important;}
+/* 强制主区左右两栏横排；两栏等高，使左侧参数卡片底边与右侧产物卡片对齐 */
+#rs-main {flex-wrap: nowrap !important; gap: 18px !important; align-items: stretch !important;}
 #rs-main > * {flex: 1 1 0 !important; min-width: 0 !important;}
+/* 左栏纵向布局：参数卡片撑满剩余高度，按钮固定在底部 */
+#rs-left {display: flex !important; flex-direction: column !important;}
+#rs-params {flex: 1 1 auto !important;}
 /* 生成按钮不被拉伸过高 */
-#rs-gen {margin-top: 12px !important; padding: 12px 0 !important;}
+#rs-gen {margin-top: 12px !important; padding: 12px 0 !important; flex: 0 0 auto !important;}
 /* 产物文件框限高，避免右栏被撑得过长 */
 #rs-out .file-preview, #rs-out .wrap {min-height: 70px !important;}
+/* 运行状态条: 右对齐，紧贴日志区上方 */
+#rs-status-bar {margin: 8px 2px -4px 0 !important;}
 """ % dict(BG=BG, BG2=BG2, CARD=CARD, CARD_HI=CARD_HI, ACCENT=ACCENT,
            ACCENT_ACT=ACCENT_ACT, TEAL=TEAL, FG=FG, SUBFG=SUBFG, MUTED=MUTED,
            BORDER=BORDER, LOG_BG=LOG_BG, LOG_FG=LOG_FG)
@@ -243,8 +249,8 @@ def build_ui():
 
         with gr.Row(equal_height=True, elem_id='rs-main'):
             # 左: 参数区
-            with gr.Column(scale=5):
-                with gr.Column(elem_classes='rs-card'):
+            with gr.Column(scale=5, elem_id='rs-left'):
+                with gr.Column(elem_classes='rs-card', elem_id='rs-params'):
                     f_in = gr.File(label='协议表文件',
                                    file_types=['.xlsx', '.csv', '.json'])
                     t_name = gr.Textbox(label='协议名(可选)',
@@ -252,13 +258,14 @@ def build_ui():
                     c_norm = gr.Checkbox(
                         label='同时导出规范化 JSON(便于人工审阅字段解析)', value=True)
                 btn = gr.Button('⚡ 生成 Lua', variant='primary', elem_id='rs-gen')
-            # 右: 状态 + 产物
-            with gr.Column(scale=5):
-                status = gr.HTML(_status_html('就绪', 'idle'))
+            # 右: 产物
+            with gr.Column(scale=5, elem_id='rs-right'):
                 with gr.Column(elem_classes='rs-card', elem_id='rs-out'):
                     out_lua = gr.File(label='生成的 Lua 插件')
                     out_norm = gr.File(label='规范化 JSON(可选)')
 
+        # 运行状态胶囊放在日志区上方(独立一行)，避免占用右栏顶部导致两栏错位
+        status = gr.HTML(_status_html('就绪', 'idle'), elem_id='rs-status-bar')
         log = gr.Textbox(label='运行日志 · TERMINAL', lines=16, max_lines=30,
                          autoscroll=True, elem_id='rs-log',
                          placeholder='点击「⚡ 生成 Lua」后，这里会实时逐行显示进度…')
