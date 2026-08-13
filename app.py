@@ -5,19 +5,22 @@ RSLidarDissectorGen · Web 版 (Gradio)
 ======================================
 
 面向多人、跨设备的浏览器访问入口。本文件只是一层 Web 包装，不改动任何生成
-逻辑：它通过 subprocess 调用同目录下的 gen_lidar_lua.py，等价于命令行执行。
+逻辑：它通过 subprocess 流式调用同目录下的 gen_lidar_lua.py，等价于命令行执行，
+并把日志逐行、按阶段实时推送到浏览器(与桌面 GUI 的进度体验一致)。
 
-部署到 Hugging Face Spaces:
-  1. 新建一个 Space，SDK 选择 Gradio。
-  2. 在 Space 的 Settings → Variables and secrets 里新增 Secret:
-        名称: LIDAR_LLM_KEY   值: 你的智谱 API Key
-     (可选覆盖: LIDAR_LLM_MODEL / LIDAR_LLM_BASE)
-  3. 把本仓库文件(app.py / gen_lidar_lua.py / requirements.txt)上传即可。
+部署到 Render.com:
+  1. 把本仓库推到 GitHub。
+  2. Render → New Web Service → 连接仓库；Build: pip install -r requirements.txt；
+     Start: python app.py；Instance: Free。
+  3. environment variables 可留空(用代码内置 key)；如需覆盖填 LIDAR_LLM_KEY 等。
 
 本地运行:  python3 app.py   然后浏览器打开终端提示的地址。
 """
 import os
 import sys
+import time
+import queue
+import threading
 import tempfile
 import subprocess
 
@@ -29,23 +32,76 @@ GEN_SCRIPT = os.path.join(HERE, 'gen_lidar_lua.py')
 # 单次任务上限，避免有人上传超大文件拖垮免费实例(单位: 字节)。
 _MAX_UPLOAD = 8 * 1024 * 1024
 
+# ---- 与桌面 GUI 一致的 Cyber Noir · 红黑霓虹配色 --------------------------
+BG = '#1b1d23'       # 石墨主背景
+BG2 = '#22252d'      # 次级背景/头部
+CARD = '#262932'     # 卡片面
+CARD_HI = '#2f333d'  # 输入底
+ACCENT = '#e0384f'   # 霓虹红主色
+ACCENT_ACT = '#ff5068'
+TEAL = '#3fc8c0'     # 青蓝辅助色
+FG = '#e8eaed'       # 主文字
+SUBFG = '#a2a7b2'    # 次级文字
+MUTED = '#6b7080'    # 占位/弱文字
+BORDER = '#353945'
+LOG_BG = '#171a20'
+LOG_FG = '#cdd2db'
+
 
 def _default_name(path):
     base = os.path.splitext(os.path.basename(path))[0]
     return 'RS-' + base.split('_')[0].split(' ')[0]
 
 
+def _stage_for(line):
+    """从日志关键字推断当前阶段(与 GUI 的 _stage_for 保持同一套措辞)。"""
+    low = line.lower()
+    if '429' in line or 'rate limit' in low or '重试' in line:
+        return 'LLM 服务器繁忙，重试中…'
+    if '已收到模型响应' in line:
+        return '已收到响应，规范化中…'
+    if '等待模型返回' in line:
+        return '等待模型返回…'
+    if '正在连接大模型' in line:
+        return '正在连接大模型…'
+    if 'llm 规范化中' in low:
+        return 'LLM 规范化中…'
+    if '解析模型响应' in line:
+        return '解析模型响应…'
+    if '边界自愈' in line or '[autofix]' in low:
+        return '边界自愈中…'
+    if '校验规范化文档' in line or '[warn]' in low:
+        return '校验中…'
+    if '生成 lua 插件' in low:
+        return '生成 Lua 插件中…'
+    if low.startswith('wrote') and low.endswith('bytes'):
+        return '完成 ✓'
+    return None
+
+
+def _status_html(text, kind='run'):
+    """右上角状态胶囊: 灰=就绪 红=运行 绿=完成 亮红=失败。"""
+    color = {'idle': MUTED, 'run': ACCENT, 'ok': '#4ade80',
+             'err': ACCENT_ACT}.get(kind, ACCENT)
+    dot = ('<span style="display:inline-block;width:9px;height:9px;'
+           'border-radius:50%%;background:%s;margin-right:8px;'
+           'box-shadow:0 0 8px %s;"></span>') % (color, color)
+    return ('<div class="rs-status">%s<span style="color:%s">%s</span></div>'
+            % (dot, FG, text))
+
+
 def generate(file_obj, proto_name, export_norm):
-    """上传协议表 → 调用 gen_lidar_lua.py → 返回(日志, lua 文件, norm 文件)。"""
+    """生成器: 逐行 yield (状态HTML, 日志文本, lua文件, norm文件)。"""
     if file_obj is None:
-        return '请先上传协议表文件(.xlsx / .csv / .json)。', None, None
+        yield _status_html('未选择文件', 'err'), '请先上传协议表文件(.xlsx / .csv / .json)。', None, None
+        return
 
     src = file_obj.name
     if os.path.getsize(src) > _MAX_UPLOAD:
-        return '文件过大(>8MB)，请精简后再试。', None, None
+        yield _status_html('文件过大', 'err'), '文件过大(>8MB)，请精简后再试。', None, None
+        return
 
     name = (proto_name or '').strip() or _default_name(src)
-    # 每次任务用独立临时目录，天然隔离并发请求。
     workdir = tempfile.mkdtemp(prefix='rsdiss_')
     out_lua = os.path.join(workdir, name + '.lua')
     norm_out = os.path.join(workdir, name + '.norm.json') if export_norm else None
@@ -55,49 +111,151 @@ def generate(file_obj, proto_name, export_norm):
     if norm_out:
         cmd += ['--norm-out', norm_out]
 
-    # key 等敏感配置从环境变量继承(Space Secrets)，不在代码里出现明文。
-    try:
-        proc = subprocess.run(cmd, cwd=HERE, env=dict(os.environ),
-                              stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                              text=True, encoding='utf-8', errors='replace',
-                              timeout=600)
-        log = proc.stdout or ''
-    except subprocess.TimeoutExpired:
-        return '生成超时(超过 10 分钟)，可能是模型繁忙，请稍后重试。', None, None
+    lines = []
+    stage = '启动中…'
+    yield _status_html(stage, 'run'), '$ 启动生成任务…\n', None, None
+
+    proc = subprocess.Popen(cmd, cwd=HERE, env=dict(os.environ),
+                            stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                            text=True, encoding='utf-8', errors='replace',
+                            bufsize=1)
+
+    # 后台线程把子进程输出灌进队列，主循环即使无新日志也定期发送心跳，
+    # 避免 LLM 等待期(数十秒静默)导致代理/浏览器判定连接超时而中断。
+    q = queue.Queue()
+
+    def _pump():
+        for raw in proc.stdout:
+            q.put(raw.rstrip('\n'))
+        q.put(None)  # 结束哨兵
+
+    threading.Thread(target=_pump, daemon=True).start()
+
+    start = time.time()
+    done = False
+    while not done:
+        try:
+            line = q.get(timeout=3)
+        except queue.Empty:
+            # 心跳: 保持连接活跃，并显示已等待时长。
+            waited = int(time.time() - start)
+            beat = stage if not stage.endswith('…') else stage[:-1]
+            yield (_status_html('%s(已等待 %ds)' % (beat, waited), 'run'),
+                   '\n'.join(lines) + ('\n  … 处理中，已等待 %ds' % waited), None, None)
+            continue
+        if line is None:
+            done = True
+            break
+        if not line:
+            continue
+        lines.append(line)
+        st = _stage_for(line)
+        if st:
+            stage = st
+        yield _status_html(stage, 'run'), '\n'.join(lines), None, None
+    proc.wait()
 
     if proc.returncode != 0 or not os.path.isfile(out_lua):
-        return (log + '\n\n[失败] 进程退出码 %s，未生成 lua。' % proc.returncode), None, None
+        lines.append('')
+        lines.append('[失败] 进程退出码 %s，未生成 lua。' % proc.returncode)
+        yield _status_html('失败', 'err'), '\n'.join(lines), None, None
+        return
 
-    log += '\n\n[完成] 生成成功：%s' % os.path.basename(out_lua)
-    return log, out_lua, (norm_out if norm_out and os.path.isfile(norm_out) else None)
+    lines.append('')
+    lines.append('[完成] 生成成功：%s' % os.path.basename(out_lua))
+    nf = norm_out if norm_out and os.path.isfile(norm_out) else None
+    yield _status_html('完成 ✓', 'ok'), '\n'.join(lines), out_lua, nf
+
+
+_CSS = """
+:root {--rs-accent:%(ACCENT)s; --rs-teal:%(TEAL)s;}
+.gradio-container {max-width: 1080px !important; margin: auto !important;
+    background: %(BG)s !important; color: %(FG)s !important;
+    font-family: 'Segoe UI','PingFang SC','Microsoft YaHei',sans-serif !important;}
+footer {display:none !important;}
+
+/* 头部 */
+#rs-head {border-bottom: 1px solid %(BORDER)s; padding: 6px 0 14px;
+    margin-bottom: 6px;}
+#rs-head h1 {color:%(FG)s !important; font-weight:800 !important;
+    font-size: 26px !important; margin:0 0 4px !important; letter-spacing:.5px;}
+#rs-head h1 .rd {color:%(ACCENT)s;}
+#rs-sub p {color:%(SUBFG)s !important; margin:0 !important; font-size:13px;}
+
+/* 卡片 */
+.rs-card {background:%(CARD)s !important; border:1px solid %(BORDER)s !important;
+    border-radius:10px !important; padding:16px !important;}
+.rs-card .block, .rs-card .form {background:transparent !important; border:none !important;}
+label span, .rs-card label {color:%(SUBFG)s !important; font-weight:600 !important;}
+
+/* 输入/文件框 */
+input[type=text], textarea, .rs-card input {
+    background:%(CARD_HI)s !important; color:%(FG)s !important;
+    border:1px solid %(BORDER)s !important; border-radius:8px !important;}
+input[type=text]:focus, textarea:focus {border-color:%(ACCENT)s !important;
+    box-shadow:0 0 0 2px rgba(224,56,79,.25) !important;}
+.rs-card ::placeholder {color:%(MUTED)s !important;}
+.file-preview, .rs-card .wrap {background:%(CARD_HI)s !important;}
+
+/* 主按钮 */
+#rs-gen {background:%(ACCENT)s !important; color:#fff !important;
+    border:none !important; border-radius:8px !important; font-weight:700 !important;
+    font-size:15px !important; box-shadow:0 0 14px rgba(224,56,79,.45) !important;}
+#rs-gen:hover {background:%(ACCENT_ACT)s !important;}
+
+/* 复选框强调用青蓝 */
+input[type=checkbox]:checked {accent-color:%(TEAL)s !important;}
+
+/* 状态胶囊 */
+.rs-status {display:flex; align-items:center; justify-content:flex-end;
+    font-size:13px; padding:6px 2px;}
+
+/* 终端日志 */
+#rs-log textarea {background:%(LOG_BG)s !important; color:%(LOG_FG)s !important;
+    font-family:'JetBrains Mono','Consolas','DejaVu Sans Mono',monospace !important;
+    font-size:12.5px !important; border:1px solid %(BORDER)s !important;
+    border-radius:8px !important; line-height:1.5 !important;}
+#rs-log label span {color:%(ACCENT)s !important; letter-spacing:1px;}
+""" % dict(BG=BG, BG2=BG2, CARD=CARD, CARD_HI=CARD_HI, ACCENT=ACCENT,
+           ACCENT_ACT=ACCENT_ACT, TEAL=TEAL, FG=FG, SUBFG=SUBFG, MUTED=MUTED,
+           BORDER=BORDER, LOG_BG=LOG_BG, LOG_FG=LOG_FG)
 
 
 def build_ui():
-    css = """
-    .gradio-container {max-width: 980px !important; margin: auto;}
-    #title {color:#e0384f; font-weight:700;}
-    """
-    with gr.Blocks(title='RSLidar Dissector Forge', theme=gr.themes.Base(),
-                   css=css) as demo:
-        gr.Markdown('# ◤ RSLIDAR Dissector Forge', elem_id='title')
-        gr.Markdown('上传速腾雷达协议表(MSOP/DIFOP) → 一键生成 Wireshark Lua 插件。'
-                    '支持 `.xlsx / .csv / 规范化 .json`。')
-        with gr.Row():
-            with gr.Column(scale=1):
-                f_in = gr.File(label='协议表文件',
-                               file_types=['.xlsx', '.csv', '.json'])
-                t_name = gr.Textbox(label='协议名(可选)',
-                                    placeholder='留空取文件名；建议填 RS-型号，如 RS-Helios')
-                c_norm = gr.Checkbox(label='同时导出规范化 JSON(便于人工审阅字段解析)',
-                                     value=True)
-                btn = gr.Button('⚡ 生成 Lua', variant='primary')
-            with gr.Column(scale=1):
-                out_lua = gr.File(label='生成的 Lua 插件')
-                out_norm = gr.File(label='规范化 JSON(可选)')
-        log = gr.Textbox(label='运行日志', lines=16, max_lines=30, autoscroll=True)
+    theme = gr.themes.Base(primary_hue='red', neutral_hue='slate').set(
+        body_background_fill=BG, block_background_fill=CARD,
+        block_border_color=BORDER, body_text_color=FG,
+        input_background_fill=CARD_HI)
+    with gr.Blocks(title='RSLidar Dissector Forge', theme=theme, css=_CSS) as demo:
+        with gr.Column(elem_id='rs-head'):
+            gr.HTML('<h1><span class="rd">◤ RSLIDAR</span> Dissector Forge</h1>')
+            gr.Markdown('上传速腾雷达协议表(MSOP/DIFOP) → 一键生成 Wireshark Lua 插件。'
+                        '支持 `.xlsx / .csv / 规范化 .json`。', elem_id='rs-sub')
+
+        with gr.Row(equal_height=True):
+            # 左: 参数区
+            with gr.Column(scale=5):
+                with gr.Column(elem_classes='rs-card'):
+                    f_in = gr.File(label='协议表文件',
+                                   file_types=['.xlsx', '.csv', '.json'])
+                    t_name = gr.Textbox(label='协议名(可选)',
+                                        placeholder='留空取文件名；建议填 RS-型号，如 RS-Helios')
+                    c_norm = gr.Checkbox(
+                        label='同时导出规范化 JSON(便于人工审阅字段解析)', value=True)
+                btn = gr.Button('⚡ 生成 Lua', variant='primary', elem_id='rs-gen')
+            # 右: 状态 + 产物
+            with gr.Column(scale=5):
+                status = gr.HTML(_status_html('就绪', 'idle'))
+                with gr.Column(elem_classes='rs-card'):
+                    out_lua = gr.File(label='生成的 Lua 插件')
+                    out_norm = gr.File(label='规范化 JSON(可选)')
+
+        log = gr.Textbox(label='运行日志 · TERMINAL', lines=16, max_lines=30,
+                         autoscroll=True, elem_id='rs-log',
+                         placeholder='点击「⚡ 生成 Lua」后，这里会实时逐行显示进度…')
 
         btn.click(generate, inputs=[f_in, t_name, c_norm],
-                  outputs=[log, out_lua, out_norm])
+                  outputs=[status, log, out_lua, out_norm])
     return demo
 
 
@@ -107,4 +265,7 @@ if __name__ == '__main__':
         sys.exit(1)
     # 端口: Render 等平台通过 $PORT 注入; 本地无该变量时回退 7860。
     port = int(os.environ.get('PORT', '7860'))
-    build_ui().queue().launch(server_name='0.0.0.0', server_port=port)
+    # max_threads 放宽以支持并发长任务; queue 保证流式心跳持续下发。
+    build_ui().queue(max_size=16).launch(
+        server_name='0.0.0.0', server_port=port, max_threads=40,
+        show_error=True)
