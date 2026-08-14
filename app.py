@@ -188,6 +188,12 @@ footer {display:none !important;}
     font-size: 26px !important; margin:0 0 4px !important; letter-spacing:.5px;}
 #rs-head h1 .rd {color:%(ACCENT)s;}
 #rs-sub p {color:%(SUBFG)s !important; margin:0 !important; font-size:13px;}
+/* 副标题内的行内代码: 统一暗色底，避免部分浏览器渲染成蓝色高亮块 */
+#rs-sub code, .rs-card code {background:%(CARD_HI)s !important;
+    color:%(TEAL)s !important; padding:1px 6px !important;
+    border-radius:4px !important; border:1px solid %(BORDER)s !important;
+    font-family:'JetBrains Mono','Consolas',monospace !important;
+    box-shadow:none !important;}
 
 /* 卡片 */
 .rs-card {background:%(CARD)s !important; border:1px solid %(BORDER)s !important;
@@ -203,6 +209,10 @@ input[type=text]:focus, textarea:focus {border-color:%(ACCENT)s !important;
     box-shadow:0 0 0 2px rgba(224,56,79,.25) !important;}
 .rs-card ::placeholder {color:%(MUTED)s !important;}
 .file-preview, .rs-card .wrap {background:%(CARD_HI)s !important;}
+/* 文件拖放区最小高度: 防止部分浏览器/布局引擎把上传框压扁成小方块 */
+#rs-params .file-preview, #rs-params .wrap,
+.rs-card [data-testid="block-info"] ~ * .wrap {min-height: 150px !important;}
+#rs-params .upload-container, #rs-params .file-drop {min-height: 150px !important;}
 
 /* 主按钮 */
 #rs-gen {background:%(ACCENT)s !important; color:#fff !important;
@@ -210,8 +220,26 @@ input[type=text]:focus, textarea:focus {border-color:%(ACCENT)s !important;
     font-size:15px !important; box-shadow:0 0 14px rgba(224,56,79,.45) !important;}
 #rs-gen:hover {background:%(ACCENT_ACT)s !important;}
 
-/* 复选框强调用青蓝 */
-input[type=checkbox]:checked {accent-color:%(TEAL)s !important;}
+/* 复选框强调用青蓝; 同时用自定义外观兜底部分不支持 accent-color 的浏览器 */
+input[type=checkbox] {accent-color:%(TEAL)s !important;
+    width:16px !important; height:16px !important;
+    -webkit-appearance:none !important; -moz-appearance:none !important;
+    appearance:none !important; cursor:pointer !important;
+    background:%(CARD_HI)s !important;
+    border:1.5px solid %(BORDER)s !important; border-radius:4px !important;
+    position:relative !important; vertical-align:middle !important;}
+input[type=checkbox]:checked {background:%(TEAL)s !important;
+    border-color:%(TEAL)s !important;}
+input[type=checkbox]:checked::after {content:'' !important;
+    position:absolute !important; left:5px !important; top:1px !important;
+    width:4px !important; height:9px !important;
+    border:solid #10141a !important; border-width:0 2px 2px 0 !important;
+    transform:rotate(45deg) !important;}
+/* 复选框那行文字换行时不要出现纵向滚动条，改为自适应高度 */
+#rs-chk, #rs-chk *, .rs-card label {overflow:visible !important;}
+#rs-chk, #rs-chk .wrap, #rs-chk label {height:auto !important;
+    min-height:0 !important; max-height:none !important;}
+#rs-chk label {white-space:normal !important; line-height:1.4 !important;}
 
 /* 状态胶囊 */
 .rs-status {display:flex; align-items:center; justify-content:flex-end;
@@ -265,7 +293,8 @@ def build_ui():
                     t_name = gr.Textbox(label='协议名(可选)',
                                         placeholder='留空取文件名；建议填 RS-型号，如 RS-Helios')
                     c_norm = gr.Checkbox(
-                        label='同时导出规范化 JSON(便于人工审阅字段解析)', value=True)
+                        label='同时导出规范化 JSON(便于人工审阅字段解析)', value=True,
+                        elem_id='rs-chk')
                 btn = gr.Button('⚡ 生成 Lua', variant='primary', elem_id='rs-gen')
             # 右: 产物
             with gr.Column(scale=5, elem_id='rs-right'):
