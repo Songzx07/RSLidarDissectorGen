@@ -174,7 +174,20 @@ def generate(file_obj, proto_name, export_norm):
 
 
 _CSS = """
-:root {--rs-accent:%(ACCENT)s; --rs-teal:%(TEAL)s;}
+:root {--rs-accent:%(ACCENT)s; --rs-teal:%(TEAL)s; color-scheme: dark;}
+/* 全局兜底: 强制暗底暗字，避免任何组件跟随浏览器/系统主题色而变白。
+   覆盖 Gradio 各层容器(块/表单/文件/下载区/表格等)的背景与文字色。 */
+.gradio-container, .gradio-container * {color-scheme: dark;}
+.gradio-container .block, .gradio-container .form,
+.gradio-container .wrap, .gradio-container .container,
+.gradio-container .file-preview, .gradio-container .file,
+.gradio-container .head, .gradio-container .empty,
+.gradio-container [class*="file"], .gradio-container [class*="download"],
+.gradio-container [data-testid="block-info"] {
+    background-color:%(CARD_HI)s !important;
+    color:%(FG)s !important; border-color:%(BORDER)s !important;}
+.gradio-container a, .gradio-container .file a,
+.gradio-container [class*="download"] a {color:%(TEAL)s !important;}
 .gradio-container {max-width: 1600px !important; width: 96%% !important;
     margin: 0 auto !important; padding: 8px 24px 24px !important;
     background: %(BG)s !important; color: %(FG)s !important;
@@ -209,6 +222,15 @@ input[type=text]:focus, textarea:focus {border-color:%(ACCENT)s !important;
     box-shadow:0 0 0 2px rgba(224,56,79,.25) !important;}
 .rs-card ::placeholder {color:%(MUTED)s !important;}
 .file-preview, .rs-card .wrap {background:%(CARD_HI)s !important;}
+/* 文件组件所有内部层(含空态/悬停态)统一暗底，避免部分状态下底变白 */
+#rs-out .block, #rs-out .wrap, #rs-out .file-preview,
+#rs-out [data-testid="block-info"], #rs-out .container,
+#rs-out .empty, #rs-out .file, #rs-out .head,
+#rs-out *:hover {background:%(CARD_HI)s !important;}
+#rs-out .file-preview:hover, #rs-out .wrap:hover,
+#rs-params .file-preview:hover, #rs-params .wrap:hover,
+#rs-params .upload-container:hover {background:%(CARD_HI)s !important;}
+#rs-out, #rs-params {color:%(FG)s !important;}
 /* 文件拖放区最小高度: 防止部分浏览器/布局引擎把上传框压扁成小方块 */
 #rs-params .file-preview, #rs-params .wrap,
 .rs-card [data-testid="block-info"] ~ * .wrap {min-height: 150px !important;}
