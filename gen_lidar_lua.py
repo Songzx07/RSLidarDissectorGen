@@ -645,18 +645,22 @@ def _field_parts(f):
     return f[0], f[1], f[2], f[3], {}
 
 
-def build_dissector(lb, fields, total_len, proto_label):
+def build_dissector(lb, fields, total_len, proto_label, radar_name=None):
     """
     生成 dissector 主体行列表。
     fields 每项为 (off,len,name,desc[,meta])。meta.role(来自规范JSON)优先决定字段处理:
       reserved(跳过) / timestamp / block / normal(普通)。缺省 role 时用启发式。
+    radar_name: 协议名里 RS 后面的雷达型号名；「雷达类型」字段直接固定显示它。
     """
     # 先为“普通字段”注册 ProtoField；block/timestamp 特殊处理，预留字段整体跳过。
     kinds = []
     parsed = [_field_parts(f) for f in fields]
     for (off, length, name, desc, meta) in parsed:
         role = (meta.get('role') or '').strip().lower()
-        if role == 'reserved' or (not role and _is_reserved(name)):
+        if radar_name and _is_lidar_type(name):
+            # 「雷达类型」字段固定显示协议名里的雷达型号，忽略字节值。
+            kinds.append(('radar', None))
+        elif role == 'reserved' or (not role and _is_reserved(name)):
             kinds.append(('skip', None))
         elif role == 'timestamp' or (not role and _is_timestamp(name, length)):
             kinds.append(('timestamp', None))
@@ -678,7 +682,7 @@ def build_dissector(lb, fields, total_len, proto_label):
     lines.append('    local len = buf:len()')
     lines.append('    if len < 8 then return 0 end')
     lines.append('    pinfo.cols.protocol = "%s"' % proto_label)
-    lines.append('    pinfo.cols.info = "%s (%d bytes)"' % (proto_label, total_len))
+    # 不覆盖 Info 列：保留 Wireshark/上层原本的 Info 内容，避免被插件文本淹没。
     lines.append('    local t = tree:add(%s, buf(), "%s Data (" .. len .. " bytes)")' % (lb.proto_var, proto_label))
     for i, (off, length, name, desc, meta) in enumerate(parsed):
         kind, var = kinds[i]
@@ -687,15 +691,39 @@ def build_dissector(lb, fields, total_len, proto_label):
         disp = meta.get('zh') or zh_name(name)
         # 越界保护：字段超出实际包长则跳过，避免 "Range is out of bounds"。
         lines.append('    if len >= %d then' % (off + length))
-        if kind == 'timestamp':
+        if kind == 'radar':
+            # 雷达类型：直接展示协议名里的型号，不解析字节值。
+            lines.append('        t:add(buf(%d, %d), "%s: %s")'
+                         % (off, length, lua_str(disp), lua_str(radar_name)))
+        elif kind == 'timestamp':
             # 前6字节秒 + 后4字节微秒，拼成 unix 秒.微秒 展示。
             lines.append('        local ts_sec = buf(%d, 6):uint64()' % off)
             lines.append('        local ts_usec = buf(%d, 4):uint()' % (off + 6))
             lines.append('        t:add(buf(%d, %d), "%s: " .. tostring(ts_sec) .. "." .. string.format("%%06d", ts_usec) .. " (unix)")'
                          % (off, length, lua_str(disp)))
         elif kind == 'block':
-            lines.append('        t:add(%s, buf(%d, %d), "%s (%d bytes)")'
-                         % (lb.proto_var, off, length, lua_str(disp), length))
+            bsz = meta.get('block_size')
+            if isinstance(bsz, int) and bsz > 0 and length >= bsz:
+                # 点云数据区是 N 个等长小块(如 47 字节/块)的重复结构：
+                # 按 block_size 逐块展开成子树，而非合并成一个大块。
+                n = length // bsz
+                lines.append('        local blk = t:add(%s, buf(%d, %d), "%s (%d bytes, %d×%d)")'
+                             % (lb.proto_var, off, length, lua_str(disp), length, n, bsz))
+                lines.append('        for i = 0, %d do' % (n - 1))
+                lines.append('            local bo = %d + i * %d' % (off, bsz))
+                lines.append('            if len >= bo + %d then' % bsz)
+                lines.append('                blk:add(%s, buf(bo, %d), "%s #" .. (i + 1) .. " (%d bytes)")'
+                             % (lb.proto_var, bsz, lua_str(disp), bsz))
+                lines.append('            end')
+                lines.append('        end')
+                # 余下不足一整块的尾部字节(如 CRC/填充)单独挂出。
+                rem = length - n * bsz
+                if rem > 0:
+                    lines.append('        blk:add(%s, buf(%d, %d), "尾部 (%d bytes)")'
+                                 % (lb.proto_var, off + n * bsz, rem, rem))
+            else:
+                lines.append('        t:add(%s, buf(%d, %d), "%s (%d bytes)")'
+                             % (lb.proto_var, off, length, lua_str(disp), length))
         elif kind == 'rawhex':
             # 版本号/帧头/包头等无明确数值含义的字段：原样十六进制串显示
             # (如 b0900465)，不做数值换算、不加分隔符。
@@ -705,8 +733,11 @@ def build_dissector(lb, fields, total_len, proto_label):
             var, bit_fields = var
             formula = meta.get('formula')
             if bit_fields:
-                # 有位域：父字段作为子树标题，逐位挂子字段(mask 已在 ProtoField 声明)。
-                lines.append('        local bt = t:add(%s, buf(%d, %d))' % (var, off, length))
+                # 有位域：父字段本身是「按位解析」的状态字，其整体数值无意义，
+                # 故以二进制串展示(如 0b01000000)，再逐位挂子字段。
+                lines.append('        local pv = buf(%d, %d):uint()' % (off, length))
+                lines.append('        local bt = t:add(buf(%d, %d), "%s: " .. rs_to_bin(pv, %d))'
+                             % (off, length, lua_str(disp), length * 8))
                 if formula:
                     lines.append('        bt:append_text(" [%s]")' % lua_str(str(formula)))
                 for bvar, _hi, _lo in bit_fields:
@@ -729,6 +760,25 @@ def slugify(name):
     return s or 'proto'
 
 
+def _radar_name_from_proto(proto_name):
+    """从协议名里取 RS 后面的雷达型号名(如 RS-Helios→Helios, RSM1→M1)。
+    取不到则返回 None。仅用于「雷达类型」字段的固定展示。"""
+    if not proto_name:
+        return None
+    m = re.search(r'rs[\-_ ]*([0-9A-Za-z]+)', str(proto_name), re.I)
+    if m:
+        return m.group(1)
+    return None
+
+
+def _is_lidar_type(name):
+    """判断是否为「雷达类型/型号」字段。"""
+    n = name.lower()
+    return ('雷达类型' in name or '雷达型号' in name or '型号' in name
+            or 'lidar_type' in n or 'lidartype' in n
+            or 'radar_type' in n or 'model' in n)
+
+
 # sheet 名 -> 默认端口(启发式已能跨端口，端口仅作兜底)。
 _DEFAULT_PORTS = {'msop': 6699, 'difop': 7788}
 
@@ -747,7 +797,7 @@ def _packet_dict(name, fields, total_len, magic, default_port):
     for f in fields:
         off, length, fname, desc, meta = _field_parts(f)
         item = {'offset': off, 'len': length, 'name': fname, 'desc': desc}
-        for k in ('role', 'type', 'enum', 'zh', 'bits', 'formula'):
+        for k in ('role', 'type', 'enum', 'zh', 'bits', 'formula', 'block_size'):
             if meta.get(k):
                 item[k] = meta[k]
         fs.append(item)
@@ -765,7 +815,7 @@ def _packet_fields(pkt):
     out = []
     for fld in pkt.get('fields', []):
         meta = {}
-        for k in ('role', 'type', 'enum', 'zh', 'bits', 'formula'):
+        for k in ('role', 'type', 'enum', 'zh', 'bits', 'formula', 'block_size'):
             if fld.get(k) is not None:
                 meta[k] = fld[k]
         out.append((int(fld['offset']), int(fld['len']),
@@ -780,10 +830,11 @@ def _hexstr_to_bytes(s):
     return _parse_magic_from_text(str(s))
 
 
-def build_packet(pkt, proto_prefix, port_override, bound_ports):
+def build_packet(pkt, proto_prefix, port_override, bound_ports, radar_name=None):
     """
     从规范化 packet dict 生成一段 lua，返回 (lua_lines, stat) 或 None(无字段)。
     这是 xlsx 确定性路径与 LLM/JSON 路径的共同生成核心。
+    radar_name: 协议名里 RS 后面的雷达型号，供「雷达类型」字段固定展示。
     """
     fields = _packet_fields(pkt)
     if not fields:
@@ -803,7 +854,7 @@ def build_packet(pkt, proto_prefix, port_override, bound_ports):
     lines = []
     lines.append('-- ---------------- %s ----------------' % sub_name)
     lines.append('local %s = Proto("%s", "%s")' % (proto_var, proto_id, proto_label))
-    body = build_dissector(lb, fields, total_len, proto_label)
+    body = build_dissector(lb, fields, total_len, proto_label, radar_name)
     lines.extend(lb.pf_decls)
     lines.append('')
     lines.append(lb.fields_reg_line())
@@ -995,6 +1046,50 @@ def autofix_norm(doc):
     return fixes
 
 
+def infer_block_size(doc):
+    """确定性兜底：为缺 block_size 的 block 字段，从字段名/说明里推断单块字节数。
+
+    不依赖 LLM——LLM 常漏填 block_size 导致点云区又被合并成一个大块。
+    这里从 desc/name 里正则提取块结构描述(如“每块47字节”“共22个块”“Block×32”)，
+    在能唯一确定且能整除时补上 block_size。返回修复说明列表。
+    """
+    fixes = []
+    for pkt in doc.get('packets', []):
+        for fld in pkt.get('fields', []):
+            role = (fld.get('role') or '').strip().lower()
+            if role != 'block':
+                continue
+            if isinstance(fld.get('block_size'), int) and fld['block_size'] > 0:
+                continue  # 已有则不动
+            ln = fld.get('len')
+            if not isinstance(ln, int) or ln <= 0:
+                continue
+            text = '%s %s' % (fld.get('name', ''), fld.get('desc', ''))
+            bsz = None
+            # 1) 直接给出单块字节数：“每块47字节 / 每个块 47 Byte / 单块47B / 块大小47”
+            m = re.search(r'(?:每个?块|每个?数据块|单块|块大小|每包|每帧块)\s*[:：]?\s*(\d+)\s*(?:字节|byte|bytes|b)\b',
+                          text, re.I)
+            if m:
+                bsz = int(m.group(1))
+            # 2) 给出块数：“共22个块 / 22个数据块 / ×32 / x 32 blocks”——用总长/块数
+            if bsz is None:
+                mc = re.search(r'(?:共|×|x|\*)\s*(\d+)\s*(?:个)?\s*(?:块|数据块|block)', text, re.I)
+                if mc is None:
+                    # 数量在关键词之后：“Block×32 / 数据块 ×22 / block x 16”
+                    mc = re.search(r'(?:块|数据块|block)\s*(?:×|x|\*)\s*(\d+)', text, re.I)
+                if mc:
+                    cnt = int(mc.group(1))
+                    if cnt > 0 and ln % cnt == 0:
+                        bsz = ln // cnt
+            # 采纳条件：能整除、块数>1、单块不至于过小(排除误判)。
+            if bsz and bsz > 0 and ln % bsz == 0 and ln // bsz > 1 and bsz >= 2:
+                fld['block_size'] = bsz
+                fixes.append('%s.%s: 推断 block_size=%d(%d 字节 / %d 块)'
+                             % (pkt.get('name', '?'), fld.get('name', '?'),
+                                bsz, ln, ln // bsz))
+    return fixes
+
+
 def reconcile_total_len(doc):
     """确定性修正 total_len 与字段布局的不一致。返回修复说明列表。
 
@@ -1034,6 +1129,10 @@ def reconcile_total_len(doc):
 def render_lua(doc, output, port):
     """把规范化文档渲染成一份 lua 文件。"""
     proto_name = doc.get('protocol') or 'PROTO'
+    # 确定性兜底: LLM 常漏填 block_size，这里从字段名/说明推断补上，
+    # 保证点云区能按块拆分而非合并成一个大块(不依赖模型稳定性)。
+    for fx in infer_block_size(doc):
+        print('  [autofix]', fx, flush=True)
     packets = doc.get('packets', [])
     multi = len(packets) > 1
     prefix = slugify(proto_name) if multi else ''
@@ -1046,12 +1145,26 @@ def render_lua(doc, output, port):
     out.append('-- Place this single .lua into Wireshark plugins dir.')
     out.append('-- ============================================================')
     out.append('')
+    # 位域状态字用的二进制格式化辅助: 把 v 按 nbits 位输出为二进制串，
+    # 每 4 位以空格分组(如 0100 0000)，便于按位阅读故障/状态位。
+    out.append('-- 二进制格式化(位域状态字按位展示用)')
+    out.append('local function rs_to_bin(v, nbits)')
+    out.append('    local s = ""')
+    out.append('    for i = nbits - 1, 0, -1 do')
+    out.append('        local bit = math.floor(v / (2 ^ i)) % 2')
+    out.append('        s = s .. tostring(math.floor(bit))')
+    out.append('        if i % 4 == 0 and i > 0 then s = s .. " " end')
+    out.append('    end')
+    out.append('    return "0b" .. s')
+    out.append('end')
+    out.append('')
 
     stats = []
     bound_ports = set()
+    radar_name = _radar_name_from_proto(proto_name)
     for pkt in packets:
         port_override = port if not multi else 0
-        result = build_packet(pkt, prefix, port_override, bound_ports)
+        result = build_packet(pkt, prefix, port_override, bound_ports, radar_name)
         if result is None:
             print('跳过(无字段):', pkt.get('name'))
             continue
@@ -1161,7 +1274,8 @@ _LLM_SYSTEM_PROMPT = """你是雷达通信协议解析专家。任务：把用�
           "type": "uint|int|float|ipv4|ether|bytes 之一",
           "enum": {"键":"含义"} 或省略,
           "bits": [ {"hi":整数, "lo":整数, "zh":"该位域中文名", "enum":{"键":"含义"} 或省略} ] 或省略,
-          "formula": "该字段的换算公式原文(如 电压=Data/100 V)，无则省略"
+          "formula": "该字段的换算公式原文(如 电压=Data/100 V)，无则省略",
+          "block_size": 整数(仅 role="block" 时给出：该数据区由等长小块重复构成时，单个小块的字节数，如每个点云块 47 字节则填 47；无重复结构则省略)
         }
       ]
     }
@@ -1170,7 +1284,7 @@ _LLM_SYSTEM_PROMPT = """你是雷达通信协议解析专家。任务：把用�
 
 # 转换规则（务必遵守）
 1. 只处理“协议报文”sheet(MSOP/DIFOP 及其变体)。忽略“版本记录/CONTENT/目录/修订历史”等非协议 sheet。
-2. 一个 MSOP 报文即使表格里分成 Header / Data / Tail 多段，也要合并成【一个】packet。点云数据部分用一个 role="block" 字段整体表示(name 如 data_block，len 取该段总字节数)，不要逐点展开。
+2. 一个 MSOP 报文即使表格里分成 Header / Data / Tail 多段，也要合并成【一个】packet。点云数据部分用一个 role="block" 字段整体表示(name 如 data_block，len 取该段总字节数)，不要逐点展开。若表格说明点云区是由「N 个等长小块」重复构成(如“每个数据块 47 字节，共 22 个块”或“Block×N，每块 M 字节”)，务必把单块字节数填入该 block 字段的 block_size(如 47)，插件会据此按块展开。
 3. 一个 sheet 内若含多张相互独立的报文子表(例如两张不同长度的 DIFOP，各自带独立表头/段标题)，拆成【多个】packet，name 用其段标题(如 DIFOP_1、DIFOP_2)。每个 packet 的 total_len 必须等于【它自己】字段的实际末尾(最后一个字段 offset+len)，绝不可套用别的子表的长度；不同子表的字段不能混进同一个 packet。
 4. offset：表格有偏移列就用它；没有就从 0 开始按 len 累加。字段必须按 offset 升序、连续、不重叠、不越界(末尾<=total_len；尾部变长 block 可使 Σlen 接近 total_len)。
 5. role 判定：
