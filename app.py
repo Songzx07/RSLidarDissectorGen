@@ -281,7 +281,9 @@ if __name__ == '__main__':
         sys.exit(1)
     # 端口: Render 等平台通过 $PORT 注入; 本地无该变量时回退 7860。
     port = int(os.environ.get('PORT', '7860'))
+    # ssr_mode=False: Gradio 6 默认开启 SSR，需 Node 且在反向代理(Render)下
+    #   常导致前端一直"加载中"，此处强制关闭改用纯前端渲染。
     # max_threads 放宽以支持并发长任务; queue 保证流式心跳持续下发。
     build_ui().queue(max_size=16).launch(
         server_name='0.0.0.0', server_port=port, max_threads=40,
-        show_error=True)
+        ssr_mode=False, show_error=True)
