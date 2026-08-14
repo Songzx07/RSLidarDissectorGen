@@ -241,11 +241,15 @@ input[type=checkbox]:checked {accent-color:%(TEAL)s !important;}
            BORDER=BORDER, LOG_BG=LOG_BG, LOG_FG=LOG_FG)
 
 
-def build_ui():
-    theme = gr.themes.Base(primary_hue='red', neutral_hue='slate').set(
+def _make_theme():
+    return gr.themes.Base(primary_hue='red', neutral_hue='slate').set(
         body_background_fill=BG, block_background_fill=CARD,
         block_border_color=BORDER, body_text_color=FG,
         input_background_fill=CARD_HI)
+
+
+def build_ui():
+    theme = _make_theme()
     with gr.Blocks(title='雷达协议 Lua 生成器', theme=theme, css=_CSS) as demo:
         with gr.Column(elem_id='rs-head'):
             gr.HTML('<h1><span class="rd">◤</span> 雷达协议 Lua 生成器</h1>')
@@ -296,5 +300,9 @@ if __name__ == '__main__':
 
     fastapi_app = FastAPI()
     demo = build_ui().queue(max_size=16)
-    app_mounted = gr.mount_gradio_app(fastapi_app, demo, path='/')
+    # 主题与自定义 CSS 必须显式传给 mount_gradio_app，否则挂载模式下会丢失，
+    # 界面会退回默认橙色主题、布局错乱。ssr_mode=False 避免反代下的加载问题。
+    app_mounted = gr.mount_gradio_app(
+        fastapi_app, demo, path='/',
+        theme=_make_theme(), css=_CSS, ssr_mode=False)
     uvicorn.run(app_mounted, host='0.0.0.0', port=port)
