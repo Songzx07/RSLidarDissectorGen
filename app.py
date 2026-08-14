@@ -94,15 +94,29 @@ def _status_html(text, kind='run'):
             % (dot, FG, text))
 
 
+def _log_html(text):
+    """把日志文本渲染成可见的滚动 <pre>。改用 HTML 输出而非只读 Textbox：
+    Gradio 6 的只读(disabled)Textbox 在流式更新下文字不渲染，而 gr.HTML
+    在同一 yield 里已被证明可正常刷新(状态胶囊即如此)。"""
+    safe = (str(text or '')
+            .replace('&', '&amp;').replace('<', '&lt;').replace('>', '&gt;'))
+    if safe:
+        return '<pre id="rs-log-pre">%s</pre>' % safe
+    # 空态：居中、弱化的占位提示，避免顶部孤零零一行显得临时。
+    return ('<pre id="rs-log-pre" class="empty">'
+            '<span class="rs-log-ph">等待运行 · 点击「⚡ 生成 Lua」后这里逐行显示进度</span>'
+            '</pre>')
+
+
 def generate(file_obj, proto_name, export_norm):
     """生成器: 逐行 yield (状态HTML, 日志文本, lua文件, norm文件)。"""
     if file_obj is None:
-        yield _status_html('未选择文件', 'err'), '请先上传协议表文件(.xlsx / .csv / .json)。', None, None
+        yield _status_html('未选择文件', 'err'), _log_html('请先上传协议表文件(.xlsx / .csv / .json)。'), None, None
         return
 
     src = file_obj.name
     if os.path.getsize(src) > _MAX_UPLOAD:
-        yield _status_html('文件过大', 'err'), '文件过大(>8MB)，请精简后再试。', None, None
+        yield _status_html('文件过大', 'err'), _log_html('文件过大(>8MB)，请精简后再试。'), None, None
         return
 
     name = (proto_name or '').strip() or _default_name(src)
@@ -117,7 +131,7 @@ def generate(file_obj, proto_name, export_norm):
 
     lines = []
     stage = '启动中…'
-    yield _status_html(stage, 'run'), '$ 启动生成任务…\n', None, None
+    yield _status_html(stage, 'run'), _log_html('$ 启动生成任务…\n'), None, None
 
     proc = subprocess.Popen(cmd, cwd=HERE, env=dict(os.environ),
                             stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
@@ -147,7 +161,7 @@ def generate(file_obj, proto_name, export_norm):
             dots = '.' * (beats % 4)
             base = stage[:-1] if stage.endswith('…') else stage
             yield (_status_html('%s%s' % (base, dots), 'run'),
-                   '\n'.join(lines), None, None)
+                   _log_html('\n'.join(lines)), None, None)
             continue
         if line is None:
             done = True
@@ -158,19 +172,19 @@ def generate(file_obj, proto_name, export_norm):
         st = _stage_for(line)
         if st:
             stage = st
-        yield _status_html(stage, 'run'), '\n'.join(lines), None, None
+        yield _status_html(stage, 'run'), _log_html('\n'.join(lines)), None, None
     proc.wait()
 
     if proc.returncode != 0 or not os.path.isfile(out_lua):
         lines.append('')
         lines.append('[失败] 进程退出码 %s，未生成 lua。' % proc.returncode)
-        yield _status_html('失败', 'err'), '\n'.join(lines), None, None
+        yield _status_html('失败', 'err'), _log_html('\n'.join(lines)), None, None
         return
 
     lines.append('')
     lines.append('[完成] 生成成功：%s' % os.path.basename(out_lua))
     nf = norm_out if norm_out and os.path.isfile(norm_out) else None
-    yield _status_html('完成 ✓', 'ok'), '\n'.join(lines), out_lua, nf
+    yield _status_html('完成 ✓', 'ok'), _log_html('\n'.join(lines)), out_lua, nf
 
 
 _CSS = """
@@ -227,10 +241,22 @@ label span, .rs-card label {color:%(SUBFG)s !important; font-weight:600 !importa
 /* 输入/文件框 */
 input[type=text], textarea, .rs-card input {
     background:%(CARD_HI)s !important; color:%(FG)s !important;
-    border:1px solid %(BORDER)s !important; border-radius:8px !important;}
+    border:1px solid %(BORDER)s !important; border-radius:8px !important;
+    padding:10px 12px !important; font-size:13.5px !important;
+    line-height:1.4 !important;}
 input[type=text]:focus, textarea:focus {border-color:%(ACCENT)s !important;
     box-shadow:0 0 0 2px rgba(224,56,79,.25) !important;}
 .rs-card ::placeholder {color:%(MUTED)s !important;}
+/* 协议名标签与输入框贴合、间距紧凑，去掉临时错乱感 */
+#rs-params label {margin-bottom:6px !important;}
+#rs-params .block {padding:0 !important;}
+/* 消除输入框"框中框": textbox 外层容器透明无边框，只留 input 自身一个框 */
+#rs-params .block, #rs-params .form, #rs-params .container,
+#rs-params [data-testid="block-info"] {
+    background:transparent !important; background-color:transparent !important;
+    border:none !important; box-shadow:none !important;}
+#rs-params input[type=text] {
+    background:%(CARD_HI)s !important; border:1px solid %(BORDER)s !important;}
 .file-preview, .rs-card .wrap {background:%(CARD_HI)s !important;}
 /* 文件组件所有内部层(含空态/悬停态)统一暗底，避免部分状态下底变白 */
 #rs-out .block, #rs-out .wrap, #rs-out .file-preview,
@@ -243,8 +269,15 @@ input[type=text]:focus, textarea:focus {border-color:%(ACCENT)s !important;
 #rs-out, #rs-params {color:%(FG)s !important;}
 /* 文件拖放区最小高度: 防止部分浏览器/布局引擎把上传框压扁成小方块 */
 #rs-params .file-preview, #rs-params .wrap,
-.rs-card [data-testid="block-info"] ~ * .wrap {min-height: 150px !important;}
-#rs-params .upload-container, #rs-params .file-drop {min-height: 150px !important;}
+.rs-card [data-testid="block-info"] ~ * .wrap {min-height: 220px !important;}
+#rs-params .upload-container, #rs-params .file-drop {min-height: 220px !important;}
+/* 上传区撑满卡片宽度，避免内容缩在中间成窄条 */
+#rs-params .file-preview, #rs-params .wrap, #rs-params .upload-container,
+#rs-params .file-drop, #rs-params [data-testid="block-info"] ~ * {
+    width:100%% !important; box-sizing:border-box !important;}
+#rs-params .wrap, #rs-params .upload-container, #rs-params .file-drop {
+    display:flex !important; flex-direction:column !important;
+    align-items:center !important; justify-content:center !important;}
 
 /* 主按钮 */
 #rs-gen {background:%(ACCENT)s !important; color:#fff !important;
@@ -262,11 +295,13 @@ input[type=checkbox] {accent-color:%(TEAL)s !important;
     position:relative !important; vertical-align:middle !important;}
 input[type=checkbox]:checked {background:%(TEAL)s !important;
     border-color:%(TEAL)s !important;}
+/* 自绘对勾: 用居中定位 + 匀称比例，避免固定像素导致的歪斜、偏位 */
 input[type=checkbox]:checked::after {content:'' !important;
-    position:absolute !important; left:5px !important; top:1px !important;
-    width:4px !important; height:9px !important;
+    position:absolute !important; left:50%% !important; top:47%% !important;
+    width:3.5px !important; height:7.5px !important;
     border:solid #10141a !important; border-width:0 2px 2px 0 !important;
-    transform:rotate(45deg) !important;}
+    transform:translate(-50%%, -50%%) rotate(45deg) !important;
+    box-sizing:content-box !important;}
 /* 复选框那行文字换行时不要出现纵向滚动条，改为自适应高度 */
 #rs-chk, #rs-chk *, .rs-card label {overflow:visible !important;}
 #rs-chk, #rs-chk .wrap, #rs-chk label {height:auto !important;
@@ -274,33 +309,51 @@ input[type=checkbox]:checked::after {content:'' !important;
 #rs-chk label {white-space:normal !important; line-height:1.4 !important;}
 
 /* 状态胶囊 */
-.rs-status {display:flex; align-items:center; justify-content:flex-end;
+.rs-status {display:flex; align-items:center; justify-content:flex-start;
     font-size:13px; padding:6px 2px;}
 
-/* 终端日志 */
-#rs-log textarea {background:%(LOG_BG)s !important; color:%(LOG_FG)s !important;
+/* 终端日志(gr.HTML + <pre>) */
+#rs-log {display:block !important;}
+#rs-log #rs-log-pre {display:block !important; margin:0 !important;
+    min-height:320px !important; max-height:520px !important;
+    overflow-y:auto !important; white-space:pre-wrap !important;
+    word-break:break-all !important;
+    background:%(LOG_BG)s !important; color:%(LOG_FG)s !important;
+    -webkit-text-fill-color:%(LOG_FG)s !important;
     font-family:'JetBrains Mono','Consolas','DejaVu Sans Mono',monospace !important;
-    font-size:12.5px !important; border:1px solid %(BORDER)s !important;
-    border-radius:8px !important; line-height:1.5 !important;}
-#rs-log label span {color:%(ACCENT)s !important; letter-spacing:1px;}
-/* 取消日志区流式更新时的闪烁: 关闭 pending/generating 的动画与高亮边框 */
-#rs-log, #rs-log * {animation:none !important; transition:none !important;}
-#rs-log.pending, #rs-log .pending, #rs-log.generating,
-#rs-log .progress-bar, #rs-log .wrap.default {opacity:1 !important;
-    border-color:%(BORDER)s !important; box-shadow:none !important;}
+    font-size:12.5px !important; line-height:1.5 !important;
+    border:1px solid %(BORDER)s !important; border-radius:8px !important;
+    padding:12px 14px !important;}
+/* 空态: 占位提示居中、弱化，避免顶部孤零零一行显得临时草率 */
+#rs-log #rs-log-pre.empty {display:flex !important;
+    align-items:center !important; justify-content:center !important;
+    text-align:center !important;}
+#rs-log .rs-log-ph {color:%(MUTED)s !important;
+    -webkit-text-fill-color:%(MUTED)s !important;
+    font-family:'Segoe UI','PingFang SC','Microsoft YaHei',sans-serif !important;
+    font-size:13px !important; letter-spacing:.3px;}
+#rs-log .label-wrap span, #rs-log label span {
+    color:%(ACCENT)s !important; letter-spacing:1px;}
 
 /* 强制主区左右两栏横排；两栏等高，使左侧参数卡片底边与右侧产物卡片对齐 */
 #rs-main {flex-wrap: nowrap !important; gap: 18px !important; align-items: stretch !important;}
 #rs-main > * {flex: 1 1 0 !important; min-width: 0 !important;}
 /* 左栏纵向布局：参数卡片撑满剩余高度，按钮固定在底部 */
 #rs-left {display: flex !important; flex-direction: column !important;}
-#rs-params {flex: 1 1 auto !important;}
+#rs-params {flex: 1 1 auto !important; display:flex !important;
+    flex-direction:column !important;}
+/* 上传框(协议表文件)纵向撑满参数卡片，从而与右侧"生成的 Lua 插件"框等高 */
+#rs-params > .block:first-child,
+#rs-params [data-testid="block-info"] {flex:0 0 auto !important;}
+#rs-params .file-preview, #rs-params .wrap,
+#rs-params .upload-container, #rs-params .file-drop {
+    flex:1 1 auto !important; height:auto !important;}
 /* 生成按钮不被拉伸过高 */
 #rs-gen {margin-top: 12px !important; padding: 12px 0 !important; flex: 0 0 auto !important;}
 /* 产物文件框限高，避免右栏被撑得过长 */
 #rs-out .file-preview, #rs-out .wrap {min-height: 70px !important;}
-/* 运行状态条: 右对齐，紧贴日志区上方 */
-#rs-status-bar {margin: 8px 2px -4px 0 !important;}
+/* 运行状态条: 左对齐，紧贴日志区上方 */
+#rs-status-bar {margin: 8px 0 -4px 2px !important;}
 """ % dict(BG=BG, BG2=BG2, CARD=CARD, CARD_HI=CARD_HI, ACCENT=ACCENT,
            ACCENT_ACT=ACCENT_ACT, TEAL=TEAL, FG=FG, SUBFG=SUBFG, MUTED=MUTED,
            BORDER=BORDER, LOG_BG=LOG_BG, LOG_FG=LOG_FG)
@@ -348,13 +401,14 @@ def build_ui():
 
         # 运行状态胶囊放在日志区上方(独立一行)，避免占用右栏顶部导致两栏错位
         status = gr.HTML(_status_html('就绪', 'idle'), elem_id='rs-status-bar')
-        log = gr.Textbox(label='运行日志 · TERMINAL', lines=16, max_lines=30,
-                         autoscroll=True, elem_id='rs-log',
-                         placeholder='点击「⚡ 生成 Lua」后，这里会实时逐行显示进度…')
+        # 用 gr.HTML 渲染日志(而非只读 Textbox)：Gradio 6 的只读 Textbox
+        # 在流式更新下文字不显示，HTML 在同一 yield 里可靠刷新。
+        log = gr.HTML(_log_html(''), elem_id='rs-log',
+                      label='运行日志 · TERMINAL')
 
         btn.click(generate, inputs=[f_in, t_name, c_norm],
                   outputs=[status, log, out_lua, out_norm],
-                  show_progress='hidden')
+                  show_progress='minimal')
     return demo
 
 
@@ -363,7 +417,7 @@ if __name__ == '__main__':
         print('找不到 gen_lidar_lua.py，请与本文件放在同一目录。')
         sys.exit(1)
     # 端口: Render 等平台通过 $PORT 注入; 本地无该变量时回退 7860。
-    port = int(os.environ.get('PORT', '7860'))
+    port = int(os.environ.get('PORT', '7890'))
     print('正在启动服务，绑定端口 %d …' % port, flush=True)
 
     # 用 FastAPI + uvicorn 显式启动，而非 Gradio 内建 server：

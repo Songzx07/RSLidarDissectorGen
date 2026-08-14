@@ -608,14 +608,34 @@ def _is_reserved(name):
     return n.startswith('rev') or name.strip().startswith('预留') or '保留' in name
 
 
-def _is_version(name, length):
-    """固件/软件版本号字段：EM/E 系列这类字段是逐字节的版本段(如 PL/PS/AL 版本号)，
-    应按“点分十进制”逐字节展示(如 b0 90 04 65 -> 176.144.4.101)，
-    而非合成一个大整数。识别：名字含“版本号/版本/version”且长度为 2~8 字节。"""
+def _is_rawhex(name, length):
+    """应原样按十六进制串展示的字段(不做数值换算、不加分隔符)。包含三类：
+      1) 固件/软件版本号(PL/PS/AL 版本号、软件版本等)——逐字节版本段；
+      2) PN 号(ALPN/PLPN/PSPN/Boot PN 等 Part Number/固件编号)——原始编码；
+      3) 帧头/包头/状态头/同步标志(header/hdr/sync 等)——无明确数值含义的原始码。
+    识别：名字命中关键词，且长度为 2~8 字节的多字节字段。"""
     n = name.lower()
     if not (2 <= length <= 8):
         return False
-    return '版本号' in name or '版本' in name or 'version' in n
+    # 明确有数值/网络语义的字段绝不按裸 hex 展示(IP/端口/MAC/计数/长度等)。
+    # 英文关键词用词边界匹配，避免 'ip' 误伤 'difop'、'len' 误伤等。
+    if any(k in name for k in ('IP', '端口', '地址', 'MAC', '计数', '长度', '数量')):
+        return False
+    if re.search(r'(^|[\s_\-])(ip|port|addr|mac|count|len|length|ipv4)([\s_\-]|$)', n):
+        return False
+    if '版本号' in name or '版本' in name or 'version' in n or 'firmware' in n:
+        return True
+    # PN 号(Part Number/固件编号): ALPN/PLPN/PSPN/Boot PN 等。用词边界匹配，
+    # 避免误伤普通含 "pn" 的词：以 pn 结尾，或作为独立词/带分隔符出现。
+    compact = re.sub(r'[^a-z0-9]', '', n)
+    if compact.endswith('pn') or re.search(r'(^|[\s_\-])pn([\s_\-]|$)', n):
+        return True
+    head_cn = ('帧头', '包头', '状态头', '同步头', '同步标志')
+    # 帧头类关键词用词边界匹配，避免 'sop' 误伤 MSOP/DIFOP 等前缀字段名。
+    head_en = ('header', 'hdr', 'sync', 'pkt_head', 'pkthead', 'statushdr')
+    if any(k in name for k in head_cn) or any(k in n for k in head_en):
+        return True
+    return bool(re.search(r'(^|[\s_\-])sop([\s_\-]|$)', n))
 
 
 def _field_parts(f):
@@ -642,8 +662,13 @@ def build_dissector(lb, fields, total_len, proto_label):
             kinds.append(('timestamp', None))
         elif role == 'block' or (not role and _is_block(name, length)):
             kinds.append(('block', None))
-        elif role == 'version' or (not role and _is_version(name, length)):
-            kinds.append(('version', None))
+        elif role == 'version' or role == 'magic' or (
+                not meta.get('enum') and not meta.get('formula')
+                and not meta.get('bits') and _is_rawhex(name, length)):
+            # magic/帧头/同步字、版本号、PN 号等无数值含义字段，原样十六进制串
+            # 展示。名字命中即生效(不限 role)——LLM 常把这类字段误标 normal，
+            # 只要没有 enum/formula/bits 这类数值语义就按 hex 呈现。
+            kinds.append(('rawhex', None))
         else:
             var, _, bit_fields = lb.add_field(name, length, desc, meta)
             kinds.append(('normal', (var, bit_fields)))
@@ -671,8 +696,9 @@ def build_dissector(lb, fields, total_len, proto_label):
         elif kind == 'block':
             lines.append('        t:add(%s, buf(%d, %d), "%s (%d bytes)")'
                          % (lb.proto_var, off, length, lua_str(disp), length))
-        elif kind == 'version':
-            # 版本号：原样十六进制串显示(如 b0900465)，不做数值换算、不加分隔符。
+        elif kind == 'rawhex':
+            # 版本号/帧头/包头等无明确数值含义的字段：原样十六进制串显示
+            # (如 b0900465)，不做数值换算、不加分隔符。
             lines.append('        t:add(buf(%d, %d), "%s: " .. buf(%d, %d):bytes():tohex(true))'
                          % (off, length, lua_str(disp), off, length))
         else:
@@ -969,6 +995,42 @@ def autofix_norm(doc):
     return fixes
 
 
+def reconcile_total_len(doc):
+    """确定性修正 total_len 与字段布局的不一致。返回修复说明列表。
+
+    场景：LLM 常把某个 packet 的 total_len 填错(尤其同一 sheet 里含多张
+    独立子表，如 DIFOP_1 / DIFOP_2 时容易张冠李戴)，导致字段实际末尾
+    超过 total_len 而被判硬错误、无谓重试。字段布局本身(offset/len 连续
+    自洽)是可信的，故以「字段实际末尾」为准回填 total_len。
+
+    只在字段 offset 连续自洽时才修正 total_len，避免掩盖真正的结构错误。
+    """
+    fixes = []
+    for pkt in doc.get('packets', []):
+        flds = pkt.get('fields')
+        if not isinstance(flds, list) or not flds:
+            continue
+        cursor = 0
+        contiguous = True
+        for fld in flds:
+            off, ln = fld.get('offset'), fld.get('len')
+            if not isinstance(off, int) or not isinstance(ln, int):
+                contiguous = False
+                break
+            if off != cursor:
+                contiguous = False
+                break
+            cursor = off + ln
+        if not contiguous:
+            continue
+        tl = pkt.get('total_len')
+        if isinstance(tl, int) and cursor > tl:
+            fixes.append('%s: total_len %d → %d(以字段实际末尾为准)'
+                         % (pkt.get('name', '?'), tl, cursor))
+            pkt['total_len'] = cursor
+    return fixes
+
+
 def render_lua(doc, output, port):
     """把规范化文档渲染成一份 lua 文件。"""
     proto_name = doc.get('protocol') or 'PROTO'
@@ -1109,7 +1171,7 @@ _LLM_SYSTEM_PROMPT = """你是雷达通信协议解析专家。任务：把用�
 # 转换规则（务必遵守）
 1. 只处理“协议报文”sheet(MSOP/DIFOP 及其变体)。忽略“版本记录/CONTENT/目录/修订历史”等非协议 sheet。
 2. 一个 MSOP 报文即使表格里分成 Header / Data / Tail 多段，也要合并成【一个】packet。点云数据部分用一个 role="block" 字段整体表示(name 如 data_block，len 取该段总字节数)，不要逐点展开。
-3. 一个 sheet 内若含多张相互独立的报文子表(例如两张不同长度的 DIFOP，各自带独立表头/段标题)，拆成【多个】packet，name 用其段标题(如 DIFOP_1、DIFOP_2)。
+3. 一个 sheet 内若含多张相互独立的报文子表(例如两张不同长度的 DIFOP，各自带独立表头/段标题)，拆成【多个】packet，name 用其段标题(如 DIFOP_1、DIFOP_2)。每个 packet 的 total_len 必须等于【它自己】字段的实际末尾(最后一个字段 offset+len)，绝不可套用别的子表的长度；不同子表的字段不能混进同一个 packet。
 4. offset：表格有偏移列就用它；没有就从 0 开始按 len 累加。字段必须按 offset 升序、连续、不重叠、不越界(末尾<=total_len；尾部变长 block 可使 Σlen 接近 total_len)。
 5. role 判定：
    - 帧头/同步字 → magic，并把字段填到 packet.magic。
@@ -1200,6 +1262,13 @@ def normalize_with_llm(input_path, tables, proto_name):
             continue
         if not doc.get('protocol'):
             doc['protocol'] = proto_name
+        # 先做确定性修复(block 边界 + total_len 回填)，把「字段末尾超过
+        # total_len」这类布局自洽、仅 total_len 填错的问题就地消解，避免
+        # 无谓重试直至耗尽次数。
+        for fx in autofix_norm(doc):
+            print('  [autofix]', fx)
+        for fx in reconcile_total_len(doc):
+            print('  [autofix]', fx)
         errors, warnings = validate_norm(doc)
         for w in warnings:
             print('  [warn]', w)
