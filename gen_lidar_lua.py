@@ -672,12 +672,9 @@ def build_dissector(lb, fields, total_len, proto_label):
             lines.append('        t:add(%s, buf(%d, %d), "%s (%d bytes)")'
                          % (lb.proto_var, off, length, lua_str(disp), length))
         elif kind == 'version':
-            # 版本号：逐字节按十进制拼成点分字符串(如 176.144.4.101)，
-            # 每个字节本身就是十进制段号，不应合成一个大整数显示。
-            parts = ' .. "." .. '.join(
-                'tostring(buf(%d, 1):uint())' % (off + k) for k in range(length))
-            lines.append('        t:add(buf(%d, %d), "%s: " .. %s)'
-                         % (off, length, lua_str(disp), parts))
+            # 版本号：原样十六进制串显示(如 b0900465)，不做数值换算、不加分隔符。
+            lines.append('        t:add(buf(%d, %d), "%s: " .. buf(%d, %d):bytes():tohex(true))'
+                         % (off, length, lua_str(disp), off, length))
         else:
             var, bit_fields = var
             formula = meta.get('formula')
@@ -1119,7 +1116,7 @@ _LLM_SYSTEM_PROMPT = """你是雷达通信协议解析专家。任务：把用�
    - 名字或说明含 timestamp/时间戳、且>=8字节 → timestamp。
    - 名字含 REV/预留/保留 → reserved。
    - 点云数据块/大段重复数据(通常>=64字节) → block。
-   - 名字含“版本号/版本/version”的多字节字段(如 PL版本号/PS版本号/AL版本号/软件版本号，通常2~8字节) → version。这类字段是逐字节的版本段，插件会按点分十进制(如 176.144.4.101)展示，不要当成一个大整数。
+   - 名字含“版本号/版本/version”的多字节字段(如 PL版本号/PS版本号/AL版本号/软件版本号，通常2~8字节) → version。这类字段插件会原样按十六进制串展示(如 b0900465)，不做数值换算、不加分隔符。
    - 其余 → normal。
 6. type 判定：IP地址→ipv4；MAC→ether；名字像角度/坐标(pitch/yaw/x/y/z/q_*)的4字节→float；1/2/4字节整数→uint(有符号写int)；其它→bytes。
 7. enum：当说明里给出“键:含义”映射(如 “1:48线 2:96线” 或 “0:off 1:on”)时填入 enum(键为字符串)。仅整型字段可带 enum。纯粹的字节位置说明(如 “16:0(dist);1(Hist)”)不是枚举，忽略。
