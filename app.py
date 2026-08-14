@@ -283,6 +283,11 @@ input[type=checkbox]:checked::after {content:'' !important;
     font-size:12.5px !important; border:1px solid %(BORDER)s !important;
     border-radius:8px !important; line-height:1.5 !important;}
 #rs-log label span {color:%(ACCENT)s !important; letter-spacing:1px;}
+/* 取消日志区流式更新时的闪烁: 关闭 pending/generating 的动画与高亮边框 */
+#rs-log, #rs-log * {animation:none !important; transition:none !important;}
+#rs-log.pending, #rs-log .pending, #rs-log.generating,
+#rs-log .progress-bar, #rs-log .wrap.default {opacity:1 !important;
+    border-color:%(BORDER)s !important; box-shadow:none !important;}
 
 /* 强制主区左右两栏横排；两栏等高，使左侧参数卡片底边与右侧产物卡片对齐 */
 #rs-main {flex-wrap: nowrap !important; gap: 18px !important; align-items: stretch !important;}
@@ -348,7 +353,8 @@ def build_ui():
                          placeholder='点击「⚡ 生成 Lua」后，这里会实时逐行显示进度…')
 
         btn.click(generate, inputs=[f_in, t_name, c_norm],
-                  outputs=[status, log, out_lua, out_norm])
+                  outputs=[status, log, out_lua, out_norm],
+                  show_progress='hidden')
     return demo
 
 
