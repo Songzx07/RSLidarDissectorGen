@@ -174,10 +174,19 @@ def generate(file_obj, proto_name, export_norm):
 
 
 _CSS = """
-:root {--rs-accent:%(ACCENT)s; --rs-teal:%(TEAL)s; color-scheme: dark;}
-/* 全局兜底: 强制暗底暗字，避免任何组件跟随浏览器/系统主题色而变白。
-   覆盖 Gradio 各层容器(块/表单/文件/下载区/表格等)的背景与文字色。 */
-.gradio-container, .gradio-container * {color-scheme: dark;}
+:root {--rs-accent:%(ACCENT)s; --rs-teal:%(TEAL)s; color-scheme: dark only;}
+/* 从最外层锁定深色: html/body/gradio-app 都可能跟随系统浅色主题变白，
+   必须在这几层显式设 color-scheme 与背景，才能彻底压制。 */
+html, body, gradio-app, .gradio-container {
+    color-scheme: dark only !important;
+    background:%(BG)s !important; background-color:%(BG)s !important;}
+/* 全局兜底: 强制暗底暗字，避免任何组件跟随浏览器/系统主题色而变白。 */
+gradio-app *, .gradio-container * {color-scheme: dark only;}
+gradio-app .block, gradio-app .form, gradio-app .wrap,
+gradio-app .container, gradio-app .file-preview, gradio-app .file,
+gradio-app .head, gradio-app .empty,
+gradio-app [class*="file"], gradio-app [class*="download"],
+gradio-app [data-testid="block-info"],
 .gradio-container .block, .gradio-container .form,
 .gradio-container .wrap, .gradio-container .container,
 .gradio-container .file-preview, .gradio-container .file,
@@ -186,7 +195,8 @@ _CSS = """
 .gradio-container [data-testid="block-info"] {
     background-color:%(CARD_HI)s !important;
     color:%(FG)s !important; border-color:%(BORDER)s !important;}
-.gradio-container a, .gradio-container .file a,
+gradio-app a, .gradio-container a,
+gradio-app [class*="download"] a,
 .gradio-container [class*="download"] a {color:%(TEAL)s !important;}
 .gradio-container {max-width: 1600px !important; width: 96%% !important;
     margin: 0 auto !important; padding: 8px 24px 24px !important;
@@ -292,10 +302,17 @@ input[type=checkbox]:checked::after {content:'' !important;
 
 
 def _make_theme():
+    # 显式把 _dark 变体设成与 light 完全相同的值：Gradio 主题默认是双模式，
+    # 会跟随系统浅色/深色切换(浅色时底会变白)。锁死后无论系统什么模式都是红黑。
     return gr.themes.Base(primary_hue='red', neutral_hue='slate').set(
-        body_background_fill=BG, block_background_fill=CARD,
-        block_border_color=BORDER, body_text_color=FG,
-        input_background_fill=CARD_HI)
+        body_background_fill=BG, body_background_fill_dark=BG,
+        block_background_fill=CARD, block_background_fill_dark=CARD,
+        block_border_color=BORDER, block_border_color_dark=BORDER,
+        body_text_color=FG, body_text_color_dark=FG,
+        input_background_fill=CARD_HI, input_background_fill_dark=CARD_HI,
+        background_fill_primary=BG, background_fill_primary_dark=BG,
+        background_fill_secondary=CARD, background_fill_secondary_dark=CARD,
+        border_color_primary=BORDER, border_color_primary_dark=BORDER)
 
 
 def build_ui():
@@ -355,5 +372,7 @@ if __name__ == '__main__':
     # 界面会退回默认橙色主题、布局错乱。ssr_mode=False 避免反代下的加载问题。
     app_mounted = gr.mount_gradio_app(
         fastapi_app, demo, path='/',
-        theme=_make_theme(), css=_CSS, ssr_mode=False)
+        theme=_make_theme(), css=_CSS, ssr_mode=False,
+        head='<meta name="color-scheme" content="dark">'
+             '<style>:root{color-scheme:dark only}</style>')
     uvicorn.run(app_mounted, host='0.0.0.0', port=port)
