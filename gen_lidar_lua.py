@@ -423,38 +423,6 @@ def split_subtables(sheet_name, rows):
     return subs
 
 
-def detect_columns(rows):
-    """
-    扫描前若干行寻找表头，按关键词定位 name/len/desc 列与数据起始行。
-    返回 dict(name_col, len_col, desc_col, group_col, start_row)。
-    必须能定位到 name 与 len 列，否则报错。
-    """
-    scan = min(len(rows), 10)
-    best = None
-    for i in range(scan):
-        header = rows[i]
-        nc = _match_col(header, _NAME_KEYS)
-        lc = _match_col(header, _LEN_KEYS)
-        dc = _match_col(header, _DESC_KEYS)
-        oc = _match_col(header, _OFF_KEYS)
-        if nc is not None and lc is not None:
-            best = {
-                'name_col': nc,
-                'len_col': lc,
-                'desc_col': dc,
-                'off_col': oc,        # 显式 Offset 列(若有)，优先于累加推断
-                'group_col': nc,      # 用名称列本身填充空 name(子项沿用上一名字)
-                'start_row': i + 1,
-                'header_keys': [str(c).strip().lower() for c in header if c],
-            }
-            break
-    if best is None:
-        raise SystemExit(
-            '无法自动识别表头列(需含"名称/信息"与"长度")。\n'
-            '请确认表格前若干行含表头，或检查关键词。')
-    return best
-
-
 # ---------------------- 帧头字段自动提取 ----------------------
 
 # 字段候选模式(按优先级)：
@@ -1295,7 +1263,7 @@ _LLM_SYSTEM_PROMPT = """你是雷达通信协议解析专家。任务：把用�
    - 名字含“版本号/版本/version”的多字节字段(如 PL版本号/PS版本号/AL版本号/软件版本号，通常2~8字节) → version。这类字段插件会原样按十六进制串展示(如 b0900465)，不做数值换算、不加分隔符。
    - 其余 → normal。
 6. type 判定：IP地址→ipv4；MAC→ether；名字像角度/坐标(pitch/yaw/x/y/z/q_*)的4字节→float；1/2/4字节整数→uint(有符号写int)；其它→bytes。
-7. enum：当说明里给出“键:含义”映射(如 “1:48线 2:96线” 或 “0:off 1:on”)时填入 enum(键为字符串)。仅整型字段可带 enum。纯粹的字节位置说明(如 “16:0(dist);1(Hist)”)不是枚举，忽略。
+7. enum：当说明里给出“键:含义”映射(如 “1:48线 2:96线” 或 “0:off 1:on”)时【必须】填入 enum(键为字符串)。凡是回波模式、时间同步方式/状态、工作模式、雷达型号等“取值→含义”类字段都要填 enum，不可省略。仅整型字段可带 enum。纯粹的字节位置说明(如 “16:0(dist);1(Hist)”)不是枚举，忽略。此外，无论是否成功填了 enum，都要把这些取值含义的原文一并保留在该字段的 desc 里(如 “0:GPS 1:PTP-E2E …”)，作为兜底。
 8. zh 必填：把英文/缩写字段名翻成简洁中文(如 lidar_type→雷达类型, temperature→温度, motor_speed→电机转速)。已是中文则原样。
 9. magic 只保留十六进制数字(去掉 0x、空格、下划线)，如 "0xA5 0xFF 0x00 0x5A" → "a5ff005a"。
 10. 数值一律用整数类型，不要字符串包裹数字。只输出一个 JSON 对象。
