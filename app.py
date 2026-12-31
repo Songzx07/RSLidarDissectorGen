@@ -885,10 +885,17 @@ def build_ui():
                     height=124,
                     elem_id='rs-upload',
                 )
-                with gr.Row(elem_id='rs-sample-row'):
-                    gr.HTML('<span class="rs-sample-lbl">快速试用：</span>', elem_id='rs-sample-lbl-wrap')
-                    btn_demo_xlsx = gr.Button('📄 Airy 示例表 (.xlsx)', size='sm', elem_classes='rs-demo-btn')
-                    btn_demo_json = gr.Button('⚡ EM4 极速体验 (.json)', size='sm', elem_classes='rs-demo-btn')
+                has_xlsx = os.path.isfile(SAMPLE_XLSX)
+                has_json = os.path.isfile(SAMPLE_JSON)
+                btn_demo_xlsx = None
+                btn_demo_json = None
+                if has_xlsx or has_json:
+                    with gr.Row(elem_id='rs-sample-row'):
+                        gr.HTML('<span class="rs-sample-lbl">快速试用：</span>', elem_id='rs-sample-lbl-wrap')
+                        if has_xlsx:
+                            btn_demo_xlsx = gr.Button('📄 Airy 示例表 (.xlsx)', size='sm', elem_classes='rs-demo-btn')
+                        if has_json:
+                            btn_demo_json = gr.Button('⚡ EM4 极速体验 (.json)', size='sm', elem_classes='rs-demo-btn')
 
                 t_name = gr.Textbox(
                     label='协议名（可选）',
@@ -971,8 +978,10 @@ def build_ui():
 
         # ---- 交互事件绑定 ----
         f_in.change(on_file_change, inputs=[f_in, t_name], outputs=[t_name, progress_bar], show_progress='hidden')
-        btn_demo_xlsx.click(load_sample_xlsx, outputs=[f_in, t_name, r_mode, progress_bar], show_progress='hidden')
-        btn_demo_json.click(load_sample_json, outputs=[f_in, t_name, r_mode, progress_bar], show_progress='hidden')
+        if btn_demo_xlsx is not None:
+            btn_demo_xlsx.click(load_sample_xlsx, outputs=[f_in, t_name, r_mode, progress_bar], show_progress='hidden')
+        if btn_demo_json is not None:
+            btn_demo_json.click(load_sample_json, outputs=[f_in, t_name, r_mode, progress_bar], show_progress='hidden')
 
         btn_gen.click(
             generate,
