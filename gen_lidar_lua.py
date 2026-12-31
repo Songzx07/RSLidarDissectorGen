@@ -71,8 +71,9 @@ def guess_type(name, length):
 
 
 # 规范JSON字段类型 -> (lua_proto_type, base)。未知/缺省返回 (None,None) 触发启发式。
-def _norm_type_to_lua(norm_type, length):
-    """把规范化 type(uint/int/float/ipv4/ether/bytes) 映射为 Wireshark 类型。"""
+def _norm_type_to_lua(norm_type, length, base_str=None):
+    """把规范化 type(uint/int/float/ipv4/ether/bytes) 映射为 Wireshark 类型。
+    注意：Wireshark Lua 规定有符号整型(int8/16/32)只能用 base.DEC。"""
     if not norm_type:
         return (None, None)
     t = str(norm_type).strip().lower()
@@ -86,30 +87,254 @@ def _norm_type_to_lua(norm_type, length):
         return ('bytes', None)
     if t in ('uint', 'int'):
         signed = t == 'int'
+        b = 'base.DEC' if signed else (base_str or 'base.DEC')
         if length == 1:
-            return ('int8' if signed else 'uint8', 'base.DEC')
+            return ('int8' if signed else 'uint8', b)
         if length == 2:
-            return ('int16' if signed else 'uint16', 'base.DEC')
+            return ('int16' if signed else 'uint16', b)
         if length == 4:
-            return ('int32' if signed else 'uint32', 'base.DEC')
+            return ('int32' if signed else 'uint32', b)
         # 其它长度当 bytes 处理
         return ('bytes', None)
     return (None, None)
 
 
-# 枚举提取：从 desc 中识别 "键:含义" 序列。容错分隔符与全/半角冒号。
-_ENUM_KEY = r'(0x[0-9a-fA-F]+|\d+)\s*(?::|：|=|->)\s*'
+# ---- 十六进制 / 十进制展示进制裁决 ----
+
+_DEC_PHYS_CN = ('端口', '计数', '次数', '长度', '数量', '列数', '转速', '帧率', '温度',
+                '露点', '电压', '电流', '湿度', '角度', '相角', '相位', '间隔',
+                '时间', '时长', '像素', '距离', '反射率', '标定', '增益', '频率')
+_DEC_PHYS_EN = re.compile(
+    r'(?:^|[\s_\-])(port|cnt|count|counter|len|length|size|speed|rpm|freq|frequency|rate|col|column|'
+    r'temp|tmp|tmon|volt|vmon|imon|curr|current|hum|humidity|dew|angle|fov|yaw|'
+    r'pitch|roll|phase|interval|time|duration|runningtime|pixel|dist|distance|'
+    r'pwm|zero)(?:[\s_\-\d]|$)', re.I)
+
+_HEX_ID_CN = ('帧头', '包头', '状态头', '信息头', '帧尾', '校验', '故障', '异常',
+              '错误码', '掩码', '协议版本', '雷达类型', '雷达型号', '逻辑物理地址',
+              '逻辑功能地址', '逻辑测试器地址', '网络地址')
+_HEX_ID_EN = re.compile(
+    r'(?:^|[\s_\-])(crc|crc16|crc32|checksum|csum|dataid|data_id|fault|faultid|'
+    r'faultvalue|err|error|dtc|diag|mask|flag|flags|statuscode|status_code|'
+    r'logical.*addr|netaddr|net_addr|protocol_?ver(?:sion)?|lidar_?type|'
+    r'lidar_?model|hdr|header|tail|magic|sync)(?:[\s_\-\d]|$)', re.I)
+
+_HEX_LITERAL_RE = re.compile(
+    r'\b0x[0-9a-fA-F]+\b|(?:^|[\s:：])(?:[0-9A-Fa-f]{2}\s+){1,7}[0-9A-Fa-f]{2}(?:$|[\s~;；,/])')
+
+
+def _enum_prefers_hex(enum, desc=''):
+    """枚举键是否明确以十六进制(0x.. 或含 A-F)定义。"""
+    if isinstance(enum, dict) and enum:
+        for k in enum:
+            ks = str(k).strip()
+            if ks.lower().startswith('0x'):
+                return True
+            if re.fullmatch(r'[0-9a-fA-F]+', ks) and re.search(r'[a-fA-F]', ks):
+                return True
+    if desc and re.search(r'\b0x[0-9a-fA-F]+\s*(?:[:：=]|->|表示|-(?!\d))', desc):
+        return True
+    return False
+
+
+def _split_camel(name):
+    """把 CamelCase 标识符拆成下划线小写词(如 DTCList → dtc_list, MsopDstPort → msop_dst_port)。"""
+    if not name:
+        return ''
+    s = re.sub(r'([A-Z]+)([A-Z][a-z])', r'\1_\2', str(name))
+    s = re.sub(r'([a-z0-9])([A-Z])', r'\1_\2', s)
+    return s.lower()
+
+
+def resolve_base(name, length, desc='', meta=None, signed=False):
+    """为整型 ProtoField 裁决展示进制('base.HEX' / 'base.DEC')。
+    作为十六进制/十进制的唯一裁决口，兜底轻量模型遗漏或选错进制的问题。"""
+    if signed:
+        return 'base.DEC'
+    meta = meta or {}
+    role = (meta.get('role') or '').strip().lower()
+    if role in ('magic', 'version'):
+        return 'base.HEX'
+
+    zh = str(meta.get('zh') or '')
+    full_name = '%s %s' % (name or '', zh)
+    n_low = _split_camel(name)
+    enum = meta.get('enum')
+    has_hex_enum = _enum_prefers_hex(enum, desc)
+
+    # 1) 明确的十六进制标识类(CRC/DataID/故障码/协议版本/雷达类型/逻辑地址等)或 0x 枚举字段
+    if any(k in full_name for k in _HEX_ID_CN) or _HEX_ID_EN.search(n_low) or has_hex_enum:
+        return 'base.HEX'
+
+    # 2) 强物理量/计数/端口/长度类一律用十进制
+    if any(k in full_name for k in _DEC_PHYS_CN) or _DEC_PHYS_EN.search(n_low):
+        return 'base.DEC'
+
+    # 3) 显式 schema base 字段
+    mb = str(meta.get('base') or '').strip().lower()
+    if mb in ('hex', 'base.hex'):
+        return 'base.HEX'
+    if mb in ('dec', 'base.dec'):
+        return 'base.DEC'
+
+    # 4) 说明里以十六进制写法给出取值
+    if desc and _HEX_LITERAL_RE.search(desc):
+        return 'base.HEX'
+
+    return 'base.DEC'
+
+
+def _is_little_endian(desc='', meta=None):
+    """字段是否显式声明小端序(默认网络字节序/大端)。"""
+    meta = meta or {}
+    end = str(meta.get('endian') or '').strip().lower()
+    if end in ('le', 'little', 'little-endian', 'little_endian'):
+        return True
+    if end in ('be', 'big', 'big-endian', 'big_endian'):
+        return False
+    if desc and re.search(r'小端|little[\s_\-]?endian', desc, re.I):
+        return True
+    return False
+
+
+# ---- 位域 / 枚举 / 公式的确定性提取与清洗(兜底轻量模型遗漏或误判) ----
+
+_BITFIELD_HINT_RE = re.compile(
+    r'(?:^|[\s/;；,，(（])(?:bit|b)\s*\[?\s*\d+(?:\s*[-~:]\s*(?:bit|b)?\d+)?\s*\]?\s*(?:[（(][^)）]{1,24}[)）])?\s*(?:[:：\-]|indicates\b|表示)|'
+    r'第\s*\d+(?:\s*[-~到至]\s*\d+)?\s*位\s*[:：\-]?|'
+    r'(?:^|[\s/;；,，])0b[01]+\s*[:：=]', re.I)
+
+_BIT_SEG_RE = re.compile(
+    r'(?:^|[\s/;；,，(（])(?:'
+    r'(?:bit|b)\s*\[?\s*(\d+)(?:\s*[-~:]\s*(?:bit|b)?(\d+))?\s*\]?'
+    r'|第\s*(\d+)(?:\s*[-~到至]\s*(\d+))?\s*位'
+    r')\s*(?:[（(]([^)）]{1,24})[)）])?\s*(?:[:：]|-(?!\s*(?:bit|b|\d))|indicates\b|表示)\s*', re.I)
+
+
+def _has_bitfield_syntax(desc):
+    """判断说明文本是否按位(bit)定义子域。命中后绝不回退到整字段 parse_enum。"""
+    if not desc:
+        return False
+    # 排除公式中的整字段写法(如 Y=(bit15:0)/128)
+    cleaned = re.sub(r'=\s*\(\s*bit\d+:\d+\s*\)', '', desc, flags=re.I)
+    return bool(_BITFIELD_HINT_RE.search(cleaned))
+
+
+def parse_bits(desc, length):
+    """从 desc 确定性提取位域定义列表 [{hi, lo, zh, enum?}]；无则返回 None。"""
+    if not desc or length not in (1, 2, 4):
+        return None
+    cleaned = re.sub(r'=\s*\(\s*bit\d+:\d+\s*\)', '', desc, flags=re.I)
+    matches = list(_BIT_SEG_RE.finditer(cleaned))
+    if not matches:
+        return None
+    nbits = length * 8
+    bits = []
+    seen = set()
+    for i, m in enumerate(matches):
+        a = int(m.group(1) if m.group(1) is not None else m.group(3))
+        b_raw = m.group(2) if m.group(1) is not None else m.group(4)
+        b = int(b_raw) if b_raw is not None else a
+        paren_title = (m.group(5) or '').strip()
+        hi, lo = max(a, b), min(a, b)
+        # 跳过越界、重复、以及覆盖整个字段宽度的非子位域(如 bit15:0)
+        if lo < 0 or hi >= nbits or (hi - lo + 1) >= nbits or (hi, lo) in seen:
+            continue
+        seg_end = matches[i + 1].start() if i + 1 < len(matches) else len(cleaned)
+        seg = cleaned[m.end():seg_end].strip().strip('/;；,，、').strip()
+        if not seg and not paren_title:
+            continue
+        # 跳过预留位段
+        seg_head = re.split(r'[\s/;；,，]', seg)[0].lower() if seg else ''
+        if seg_head in ('reserved', 'rev', 'res', '预留', '保留') or seg.lower().startswith(('reserved', '预留', '保留')):
+            continue
+        # 切分位域标题与可能的位内取值映射(支持 "0b0: False / 0b1: True" 与 "锁相 = 1，失锁 = 0")
+        sub_enum_m = re.search(r'(?:^|[\s/;；,，])(0b[01]+|0x[0-9a-fA-F]+|\d+)\s*(?:[:：=]|->|-(?!\d))\s*', seg)
+        benum = None
+        if sub_enum_m:
+            title = paren_title or seg[:sub_enum_m.start()].strip().strip('/;；,，、:：').strip()
+            benum = _parse_sub_bit_enum(seg[sub_enum_m.start():], hi - lo + 1)
+        else:
+            title = paren_title or seg
+            # 支持 "锁相 = 1，失锁 = 0" 这种值在等号右侧的位内枚举写法
+            benum = _parse_sub_bit_enum_rhs(seg, hi - lo + 1)
+        title = re.sub(r'\s+', ' ', title).strip()[:32]
+        if not title:
+            title = 'bit%d' % lo if hi == lo else 'bit[%d:%d]' % (hi, lo)
+        item = {'hi': hi, 'lo': lo, 'zh': title}
+        if benum:
+            item['enum'] = benum
+        bits.append(item)
+        seen.add((hi, lo))
+    return bits if bits else None
+
+
+def _parse_sub_bit_enum_rhs(text, width):
+    """提取 '含义 = 数值' 形式的位内枚举(如 '锁相 = 1，失锁 = 0')。"""
+    if not text:
+        return None
+    max_v = (1 << width) - 1
+    out = {}
+    for m in re.finditer(r'([^,，;；/\n=：:]{1,16}?)\s*=\s*(0b[01]+|0x[0-9a-fA-F]+|\d+)(?=$|[\s,，;；/\n])', text, re.I):
+        lbl = m.group(1).strip()
+        raw_k = m.group(2).lower()
+        try:
+            k = int(raw_k, 2) if raw_k.startswith('0b') else (int(raw_k, 16) if raw_k.startswith('0x') else int(raw_k))
+        except ValueError:
+            continue
+        if 0 <= k <= max_v and lbl:
+            out[str(k)] = lbl
+    return out if out else None
+
+
+def _parse_sub_bit_enum(text, width):
+    """提取单个位段内部的取值映射(支持 0b0:/0b1:、0x..:、0:/1:)。"""
+    pat = re.compile(r'(?<![0-9a-zA-Z_\-~])(0b[01]+|0x[0-9a-fA-F]+|\d+)\s*(?:[:：=]|->|-(?!\d))\s*', re.I)
+    ms = list(pat.finditer(text))
+    if not ms:
+        return None
+    max_v = (1 << width) - 1
+    out = {}
+    for i, m in enumerate(ms):
+        raw_k = m.group(1).lower()
+        try:
+            k = int(raw_k, 2) if raw_k.startswith('0b') else (int(raw_k, 16) if raw_k.startswith('0x') else int(raw_k))
+        except ValueError:
+            continue
+        if k < 0 or k > max_v:
+            continue
+        end = ms[i + 1].start() if i + 1 < len(ms) else len(text)
+        lbl = _clean_enum_label(text[m.end():end])
+        if lbl:
+            out[str(k)] = lbl
+    return out if out else None
+
+
+# 枚举提取：从 desc 中识别 "键:含义" / "键-含义" / "键表示含义" 序列。
+_ENUM_KEY = r'(?<![0-9a-zA-Z_\-~])(0x[0-9a-fA-F]+|\d+)\s*(?:[:：=]|->|表示|-(?!\d))\s*'
 _ENUM_ITER = re.compile(_ENUM_KEY)
+_ENUM_PROSE_STOP = re.compile(
+    r'(?:[/;；]\s*(?:\d+\)|注[:：]|说明[:：]|note\b|if\b|when\b|synchronized\s*:))', re.I)
+
+
+def _clean_enum_label(raw):
+    """清洗枚举含义文本：切掉后续长段解释与尾部分隔符。"""
+    if not raw:
+        return ''
+    s = _ENUM_PROSE_STOP.split(raw)[0]
+    s = s.strip().strip('/,;，；、').strip()
+    s = re.sub(r'\s+', ' ', s)
+    return s[:48]
 
 
 def parse_enum(desc):
     """
     尝试从 desc 提取枚举表，返回 {int_value: label_str}；无法识别返回 None。
     支持写法示例：
-        "0x01:RS-Helios 0x02:RS-Robin" / "0：off 1：on" / "0x10：airy"(单键也认)
-    含义取到下一个键或字符串结尾；至少需 1 个有效键(键+分隔符+非空含义)。
+        "0x01:RS-Helios 0x02:RS-Robin" / "0：off 1：on" / "0-未同步；1-已同步" / "0x00表示内部计时"
+    若 desc 含位域语法(bit0/0b0等)则拒绝，避免把位域误拼成整字节枚举。
     """
-    if not desc:
+    if not desc or _has_bitfield_syntax(desc):
         return None
     matches = list(_ENUM_ITER.finditer(desc))
     if len(matches) < 1:
@@ -123,37 +348,127 @@ def parse_enum(desc):
             continue
         val_start = m.end()
         val_end = matches[i + 1].start() if i + 1 < len(matches) else len(desc)
-        label = desc[val_start:val_end].strip().strip(',;，；、').strip()
+        label = _clean_enum_label(desc[val_start:val_end])
         if not label:
             continue
         # 含义若以"数字("开头(如 "0(dist)…")多为"字节位置说明"而非枚举含义，拒绝整个候选。
-        # 但形如 "48线"(数字紧跟中文/字母)是合法枚举含义，需保留。
         if re.match(r'^\s*\d+\s*[（(]', label):
             return None
-        # 单键时，含义若还是纯数字/区间(如 "0-359")则大概率不是枚举，忽略。
-        if len(matches) == 1 and re.fullmatch(r'[0-9\.\-~/ ]+', label):
-            continue
-        # 截断过长的单项含义，避免标题又变冗长
-        label = label[:24]
+        # 单键时，含义若还是纯数字/区间/默认说明(如 "0-359" / "Default:0x70")则忽略。
+        if len(matches) == 1:
+            if re.fullmatch(r'[0-9\.\-~/ ]+', label):
+                continue
+            prefix = desc[:m.start()].lower()
+            if re.search(r'(?:default|默认|因子|factor|offset|unit|单位)\s*[:：=]?\s*$', prefix):
+                continue
         enum[key] = label
     return enum if len(enum) >= 1 else None
 
 
-def enum_to_lua(enum):
-    """{1:'on',0:'off'} 或 {'0x1':'on'} -> '{ [1] = "on", [0] = "off" }'。
-    key 兼容 int 或字符串(含 0x 前缀)，非法 key 跳过。"""
-    parts = []
-    for k, v in enum.items():
-        if isinstance(k, int):
-            ik = k
-        else:
-            s = str(k).strip()
+def _parse_enum_key(k, assume_hex=False):
+    """把枚举键(int / '0x0A' / '10' / 'A')解析为 int；失败返回 None。"""
+    if isinstance(k, int):
+        return k
+    s = str(k).strip()
+    if not s:
+        return None
+    try:
+        if s.lower().startswith('0x'):
+            return int(s, 16)
+        if s.lower().startswith('0b'):
+            return int(s, 2)
+        if assume_hex:
+            return int(s, 16)
+        return int(s, 10)
+    except ValueError:
+        if re.fullmatch(r'[0-9a-fA-F]+', s):
             try:
-                ik = int(s, 16) if s.lower().startswith('0x') else int(s)
+                return int(s, 16)
             except ValueError:
-                continue
-        parts.append('[%d] = "%s"' % (ik, lua_str(str(v))))
+                return None
+        return None
+
+
+def _enum_keys_are_bare_hex(enum):
+    """检查枚举键中是否存在无 0x 前缀的纯十六进制字母键(如 'A','B','C','D')。"""
+    if not isinstance(enum, dict):
+        return False
+    for k in enum:
+        ks = str(k).strip()
+        if not ks.lower().startswith(('0x', '0b')) and re.fullmatch(r'[0-9a-fA-F]+', ks) and re.search(r'[a-fA-F]', ks):
+            return True
+    return False
+
+
+def _sanitize_enum(enum, name='', desc='', length=1):
+    """清洗枚举表：修复无 0x 前缀的十六进制键、过滤越界键和伪默认值枚举、清理标签噪点。"""
+    if not isinstance(enum, dict) or not enum:
+        return None
+    bare_hex = _enum_keys_are_bare_hex(enum)
+    desc_hex = _enum_prefers_hex(None, desc)
+    max_val = (1 << (length * 8)) - 1 if length in (1, 2, 4) else None
+    cleaned = {}
+    for k, v in enum.items():
+        ik = _parse_enum_key(k, assume_hex=bare_hex)
+        if ik is None:
+            continue
+        if max_val is not None and (ik < 0 or ik > max_val):
+            continue
+        lbl = _clean_enum_label(str(v))
+        if not lbl:
+            continue
+        # 保留 0x 风格便于 resolve_base 感知原表进制
+        ks = str(k).strip()
+        use_hex_fmt = bare_hex or ks.lower().startswith('0x') or desc_hex
+        out_k = ('0x%02X' % ik) if use_hex_fmt else str(ik)
+        cleaned[out_k] = lbl
+    if not cleaned:
+        return None
+    # 过滤单条“默认端口/默认10Hz”这类伪枚举(会令非默认正常值在 Wireshark 里显示 Unknown)
+    if len(cleaned) == 1:
+        only_lbl = next(iter(cleaned.values())).lower()
+        n_full = '%s %s' % (name or '', desc or '')
+        is_phys = any(k in n_full for k in _DEC_PHYS_CN) or bool(_DEC_PHYS_EN.search(_split_camel(name)))
+        if is_phys and ('默认' in only_lbl or 'default' in only_lbl):
+            return None
+    return cleaned
+
+
+def enum_to_lua(enum):
+    """{1:'on',0:'off'} 或 {'0x1':'on'} 或 {'A':'Hist'} -> '{ [1] = "on", [0] = "off" }'。"""
+    bare_hex = _enum_keys_are_bare_hex(enum)
+    parts = []
+    seen = set()
+    for k, v in enum.items():
+        ik = _parse_enum_key(k, assume_hex=bare_hex)
+        if ik is None or ik in seen:
+            continue
+        seen.add(ik)
+        parts.append('[%d] = "%s"' % (ik, lua_str(_clean_enum_label(str(v)) or str(v))))
     return '{ ' + ', '.join(parts) + ' }'
+
+
+def parse_formula(desc):
+    """从 desc 提取精简换算公式或单位/精度提示；无则返回 None。"""
+    if not desc:
+        return None
+    # 1) factor / offset / unit 写法(如 "factor:1, offset:-80, Unit:°C" 或 "factor:0.01 deg")
+    m = re.search(
+        r'(factor\s*[:：=]\s*[\d.\-]+(?:\s*[,，;；]?\s*offset\s*[:：=]\s*[\d.\-]+)?'
+        r'(?:\s*[,，;；]?\s*(?:unit|单位)?\s*[:：=]?\s*[^\s/;；,，]{1,12})?)', desc, re.I)
+    if m:
+        return re.sub(r'\s+', ' ', m.group(1)).strip().rstrip(',;，；/')[:48]
+    # 2) 显式等式(含算术运算符，保留除号 /，如 "T = 503.975 * topboard_temp /4096 - 273.15" / "Y=(bit15:0)/128")
+    m = re.search(r'([A-Za-z\u4e00-\u9fff_][A-Za-z0-9\u4e00-\u9fff_]{0,12}\s*=\s*[^;；。\n]{2,56})', desc)
+    if m and re.search(r'[*/+\-]', m.group(1)) and not re.search(r'==', m.group(1)):
+        cand = m.group(1).strip().rstrip(',;，；/')
+        if len(cand) <= 64:
+            return cand
+    # 3) 明确单位/精度(如 "单位1mV" / "单位为0.01度" / "精度为0.01°")
+    m = re.search(r'((?:单位|精度|分辨率)\s*(?:为|[:：=])?\s*[\d.]+\s*[a-zA-Z°℃%μΩ度/]+)', desc)
+    if m:
+        return m.group(1).strip()[:40]
+    return None
 
 
 def bits_mask(hi, lo):
@@ -234,20 +549,31 @@ class LuaBuilder:
         t, base = _norm_type_to_lua(meta.get('type'), length)
         if t is None:
             t, base = guess_type(name, length)
+        # 进制裁决：对无符号整型按字段语义/说明/schema统一决定 HEX 或 DEC(有符号固定 DEC)。
+        if t in ('uint8', 'uint16', 'uint32'):
+            base = resolve_base(name, length, desc, meta, signed=False)
+        elif t in ('int8', 'int16', 'int32'):
+            base = 'base.DEC'
         # 中文名：优先 meta.zh，否则英->中词典。
         disp = meta.get('zh') or zh_name(name)
         label = lua_str(disp)
         abbr = '%s.f%03d' % (self.proto_abbr, self._n - 1)
-        # 位域：仅整型字段生效。给了 bits 就不再解析字段级枚举(二者互斥)。
-        bit_fields = self._add_bits(sid, abbr, t, base, meta.get('bits')) \
+        # 位域：仅整型字段生效。给了 bits(或从 desc 兜底识别出 bits)就不再解析字段级枚举。
+        raw_bits = meta.get('bits')
+        if not raw_bits and t in ('uint8', 'uint16', 'uint32'):
+            raw_bits = parse_bits(desc, length)
+        bit_fields = self._add_bits(sid, abbr, t, base, raw_bits) \
             if t in ('uint8', 'uint16', 'uint32') else []
-        # 枚举：优先 meta.enum(dict)，否则从 desc 解析(仅整型)。有 bits 时跳过。
+        # 枚举：优先 meta.enum(经清洗)，否则从 desc 解析(仅整型、且无 bits/无位域语法)。
         enum = None
         if t in ('uint8', 'uint16', 'uint32') and not bit_fields:
             if isinstance(meta.get('enum'), dict) and meta['enum']:
-                enum = {str(k): str(v) for k, v in meta['enum'].items()}
-            else:
-                enum = parse_enum(desc)
+                enum = _sanitize_enum(meta['enum'], name, desc, length)
+            elif not _has_bitfield_syntax(desc):
+                enum = _sanitize_enum(parse_enum(desc), name, desc, length)
+            # 若清洗后得到带 0x 键的枚举，复核一次进制(如 frame_rate 0x0A:10Hz)
+            if enum and _enum_prefers_hex(enum, desc):
+                base = 'base.HEX'
         if t == 'float':
             decl = 'local pf_%s = ProtoField.float("%s", "%s")' % (sid, abbr, label)
         elif t == 'bytes':
@@ -593,14 +919,15 @@ def _is_rawhex(name, length):
         return False
     if '版本号' in name or '版本' in name or 'version' in n or 'firmware' in n:
         return True
-    # PN 号(Part Number/固件编号): ALPN/PLPN/PSPN/Boot PN 等。用词边界匹配，
-    # 避免误伤普通含 "pn" 的词：以 pn 结尾，或作为独立词/带分隔符出现。
+    # PN 号(Part Number/固件编号)与多字节序列号(SN): 原始编码串展示
     compact = re.sub(r'[^a-z0-9]', '', n)
     if compact.endswith('pn') or re.search(r'(^|[\s_\-])pn([\s_\-]|$)', n):
         return True
-    head_cn = ('帧头', '包头', '状态头', '同步头', '同步标志')
-    # 帧头类关键词用词边界匹配，避免 'sop' 误伤 MSOP/DIFOP 等前缀字段名。
-    head_en = ('header', 'hdr', 'sync', 'pkt_head', 'pkthead', 'statushdr')
+    if ('序列号' in name or compact in ('sn', 'intsn') or re.search(r'(^|[\s_\-])sn([\s_\-]|$)', n)) and length <= 8:
+        return True
+    head_cn = ('帧头', '包头', '状态头', '信息头', '同步头', '同步标志', '帧尾')
+    # 帧头/帧尾类关键词用词边界匹配，避免 'sop' 误伤 MSOP/DIFOP 等前缀字段名。
+    head_en = ('header', 'hdr', 'sync', 'pkt_head', 'pkthead', 'statushdr', 'infohdr', 'tail')
     if any(k in name for k in head_cn) or any(k in n for k in head_en):
         return True
     return bool(re.search(r'(^|[\s_\-])sop([\s_\-]|$)', n))
@@ -625,8 +952,9 @@ def build_dissector(lb, fields, total_len, proto_label, radar_name=None):
     parsed = [_field_parts(f) for f in fields]
     for (off, length, name, desc, meta) in parsed:
         role = (meta.get('role') or '').strip().lower()
-        if radar_name and _is_lidar_type(name):
-            # 「雷达类型」字段固定显示协议名里的雷达型号，忽略字节值。
+        has_enum = bool(meta.get('enum')) or (not _has_bitfield_syntax(desc) and bool(parse_enum(desc)))
+        if radar_name and _is_lidar_type(name) and not has_enum and not meta.get('bits'):
+            # 无枚举的「雷达类型」字段：显示实际十六进制字节并附协议名里的型号提示。
             kinds.append(('radar', None))
         elif role == 'reserved' or (not role and _is_reserved(name)):
             kinds.append(('skip', None))
@@ -635,9 +963,10 @@ def build_dissector(lb, fields, total_len, proto_label, radar_name=None):
         elif role == 'block' or (not role and _is_block(name, length)):
             kinds.append(('block', None))
         elif role == 'version' or role == 'magic' or (
-                not meta.get('enum') and not meta.get('formula')
-                and not meta.get('bits') and _is_rawhex(name, length)):
-            # magic/帧头/同步字、版本号、PN 号等无数值含义字段，原样十六进制串
+                not has_enum and not meta.get('formula')
+                and not meta.get('bits') and not _has_bitfield_syntax(desc)
+                and _is_rawhex(name, length)):
+            # magic/帧头/帧尾/同步字、版本号、PN/SN 等无数值含义字段，原样十六进制串
             # 展示。名字命中即生效(不限 role)——LLM 常把这类字段误标 normal，
             # 只要没有 enum/formula/bits 这类数值语义就按 hex 呈现。
             kinds.append(('rawhex', None))
@@ -657,18 +986,32 @@ def build_dissector(lb, fields, total_len, proto_label, radar_name=None):
         if kind == 'skip':
             continue
         disp = meta.get('zh') or zh_name(name)
+        is_le = _is_little_endian(desc, meta)
+        add_fn = 'add_le' if is_le else 'add'
+        uint_fn = 'le_uint' if is_le else 'uint'
+        uint64_fn = 'le_uint64' if is_le else 'uint64'
         # 越界保护：字段超出实际包长则跳过，避免 "Range is out of bounds"。
         lines.append('    if len >= %d then' % (off + length))
         if kind == 'radar':
-            # 雷达类型：直接展示协议名里的型号，不解析字节值。
-            lines.append('        t:add(buf(%d, %d), "%s: %s")'
-                         % (off, length, lua_str(disp), lua_str(radar_name)))
+            # 雷达类型(无枚举时)：同时保留原始十六进制字节值与协议名型号提示，便于排障核对。
+            lines.append('        t:add(buf(%d, %d), "%s: 0x" .. buf(%d, %d):bytes():tohex(true) .. " (%s)")'
+                         % (off, length, lua_str(disp), off, length, lua_str(radar_name)))
         elif kind == 'timestamp':
-            # 前6字节秒 + 后4字节微秒，拼成 unix 秒.微秒 展示。
-            lines.append('        local ts_sec = buf(%d, 6):uint64()' % off)
-            lines.append('        local ts_usec = buf(%d, 4):uint()' % (off + 6))
-            lines.append('        t:add(buf(%d, %d), "%s: " .. tostring(ts_sec) .. "." .. string.format("%%06d", ts_usec) .. " (unix)")'
-                         % (off, length, lua_str(disp)))
+            if length >= 10:
+                # 10字节时间戳：前6字节秒 + 后4字节微秒
+                lines.append('        local ts_sec = buf(%d, 6):%s()' % (off, uint64_fn))
+                lines.append('        local ts_usec = buf(%d, 4):%s()' % (off + 6, uint_fn))
+                lines.append('        t:add(buf(%d, %d), "%s: " .. tostring(ts_sec) .. "." .. string.format("%%06d", ts_usec) .. " (unix)")'
+                             % (off, length, lua_str(disp)))
+            elif length == 8:
+                # 8字节时间戳：前4字节秒 + 后4字节微秒(避免旧版硬编码 off+6,4 越界崩溃)
+                lines.append('        local ts_sec = buf(%d, 4):%s()' % (off, uint_fn))
+                lines.append('        local ts_usec = buf(%d, 4):%s()' % (off + 4, uint_fn))
+                lines.append('        t:add(buf(%d, %d), "%s: " .. tostring(ts_sec) .. "." .. string.format("%%06d", ts_usec) .. " (unix)")'
+                             % (off, length, lua_str(disp)))
+            else:
+                lines.append('        t:add(buf(%d, %d), "%s: 0x" .. buf(%d, %d):bytes():tohex(true))'
+                             % (off, length, lua_str(disp), off, length))
         elif kind == 'block':
             bsz = meta.get('block_size')
             if isinstance(bsz, int) and bsz > 0 and length >= bsz:
@@ -693,29 +1036,28 @@ def build_dissector(lb, fields, total_len, proto_label, radar_name=None):
                 lines.append('        t:add(%s, buf(%d, %d), "%s (%d bytes)")'
                              % (lb.proto_var, off, length, lua_str(disp), length))
         elif kind == 'rawhex':
-            # 版本号/帧头/包头等无明确数值含义的字段：原样十六进制串显示
+            # 版本号/帧头/包头/PN/SN 等无明确数值含义的字段：原样十六进制串显示
             # (如 b0900465)，不做数值换算、不加分隔符。
             lines.append('        t:add(buf(%d, %d), "%s: " .. buf(%d, %d):bytes():tohex(true))'
                          % (off, length, lua_str(disp), off, length))
         else:
             var, bit_fields = var
-            formula = meta.get('formula')
+            formula = meta.get('formula') or parse_formula(desc)
             if bit_fields:
-                # 有位域：父字段本身是「按位解析」的状态字，其整体数值无意义，
-                # 故以二进制串展示(如 0b01000000)，再逐位挂子字段。
-                lines.append('        local pv = buf(%d, %d):uint()' % (off, length))
-                lines.append('        local bt = t:add(buf(%d, %d), "%s: " .. rs_to_bin(pv, %d))'
-                             % (off, length, lua_str(disp), length * 8))
+                # 有位域：父字段同时展示十六进制与二进制串(如 0x05 (0b0000 0101))，再逐位挂子字段。
+                lines.append('        local pv = buf(%d, %d):%s()' % (off, length, uint_fn))
+                lines.append('        local bt = t:add(buf(%d, %d), "%s: " .. string.format("0x%%0%dx", pv) .. " (" .. rs_to_bin(pv, %d) .. ")")'
+                             % (off, length, lua_str(disp), length * 2, length * 8))
                 if formula:
                     lines.append('        bt:append_text(" [%s]")' % lua_str(str(formula)))
                 for bvar, _hi, _lo in bit_fields:
-                    lines.append('        bt:add(%s, buf(%d, %d))' % (bvar, off, length))
+                    lines.append('        bt:%s(%s, buf(%d, %d))' % (add_fn, bvar, off, length))
             elif formula:
                 # 有换算公式：把公式原文附在字段值后展示(仅提示，不代算)。
-                lines.append('        t:add(%s, buf(%d, %d)):append_text(" [%s]")'
-                             % (var, off, length, lua_str(str(formula))))
+                lines.append('        t:%s(%s, buf(%d, %d)):append_text(" [%s]")'
+                             % (add_fn, var, off, length, lua_str(str(formula))))
             else:
-                lines.append('        t:add(%s, buf(%d, %d))' % (var, off, length))
+                lines.append('        t:%s(%s, buf(%d, %d))' % (add_fn, var, off, length))
         lines.append('    end')
     lines.append('    return len')
     lines.append('end')
@@ -740,11 +1082,9 @@ def _radar_name_from_proto(proto_name):
 
 
 def _is_lidar_type(name):
-    """判断是否为「雷达类型/型号」字段。"""
+    """判断是否为「雷达类型」字段(不含 lidar_model/雷达型号，避免覆盖具体型号枚举)。"""
     n = name.lower()
-    return ('雷达类型' in name or '雷达型号' in name or '型号' in name
-            or 'lidar_type' in n or 'lidartype' in n
-            or 'radar_type' in n or 'model' in n)
+    return ('雷达类型' in name or 'lidar_type' in n or 'lidartype' in n or 'radar_type' in n)
 
 
 # sheet 名 -> 默认端口(启发式已能跨端口，端口仅作兜底)。
@@ -765,7 +1105,7 @@ def _packet_dict(name, fields, total_len, magic, default_port):
     for f in fields:
         off, length, fname, desc, meta = _field_parts(f)
         item = {'offset': off, 'len': length, 'name': fname, 'desc': desc}
-        for k in ('role', 'type', 'enum', 'zh', 'bits', 'formula', 'block_size'):
+        for k in ('role', 'type', 'base', 'endian', 'enum', 'zh', 'bits', 'formula', 'block_size'):
             if meta.get(k):
                 item[k] = meta[k]
         fs.append(item)
@@ -773,7 +1113,7 @@ def _packet_dict(name, fields, total_len, magic, default_port):
         'name': name,
         'total_len': total_len,
         'default_port': default_port,
-        'magic': ('' .join('%02x' % x for x in magic)) if magic else None,
+        'magic': (''.join('%02x' % x for x in magic)) if magic else None,
         'fields': fs,
     }
 
@@ -783,7 +1123,7 @@ def _packet_fields(pkt):
     out = []
     for fld in pkt.get('fields', []):
         meta = {}
-        for k in ('role', 'type', 'enum', 'zh', 'bits', 'formula', 'block_size'):
+        for k in ('role', 'type', 'base', 'endian', 'enum', 'zh', 'bits', 'formula', 'block_size'):
             if fld.get(k) is not None:
                 meta[k] = fld[k]
         out.append((int(fld['offset']), int(fld['len']),
@@ -798,31 +1138,36 @@ def _hexstr_to_bytes(s):
     return _parse_magic_from_text(str(s))
 
 
-def build_packet(pkt, proto_prefix, port_override, bound_ports, radar_name=None):
+def build_packet(pkt, proto_prefix, port_override, bound_ports, radar_name=None, proto_name=None):
     """
     从规范化 packet dict 生成一段 lua，返回 (lua_lines, stat) 或 None(无字段)。
     这是 xlsx 确定性路径与 LLM/JSON 路径的共同生成核心。
-    radar_name: 协议名里 RS 后面的雷达型号，供「雷达类型」字段固定展示。
+    radar_name: 协议名里 RS 后面的雷达型号，供无枚举的「雷达类型」字段附型号提示。
     """
     fields = _packet_fields(pkt)
     if not fields:
         return None
     sub_name = pkt['name']
-    total_len = int(pkt.get('total_len') or (fields[-1][0] + fields[-1][1]))
+    fields_end = fields[-1][0] + fields[-1][1]
+    total_len = int(pkt.get('total_len') or fields_end)
     magic = _hexstr_to_bytes(pkt.get('magic'))
 
     slug = slugify(sub_name)
     proto_id = '%s_%s' % (proto_prefix, slug) if proto_prefix else slug
     proto_var = '%s_proto' % proto_id
-    proto_label = sub_name
+    # Protocol 列展示带上协议名，方便多雷达插件共存时一眼分辨命中的是哪款雷达。
+    if proto_name and proto_name.lower() not in sub_name.lower():
+        proto_label = '%s %s' % (proto_name, sub_name)
+    else:
+        proto_label = sub_name
     port = port_override if port_override else int(pkt.get('default_port') or 0)
 
     lb = LuaBuilder(proto_var, proto_id)
 
     lines = []
     lines.append('-- ---------------- %s ----------------' % sub_name)
-    lines.append('local %s = Proto("%s", "%s")' % (proto_var, proto_id, proto_label))
-    body = build_dissector(lb, fields, total_len, proto_label, radar_name)
+    lines.append('local %s = Proto("%s", "%s")' % (proto_var, proto_id, lua_str(proto_label)))
+    body = build_dissector(lb, fields, total_len, lua_str(proto_label), radar_name)
     lines.extend(lb.pf_decls)
     lines.append('')
     lines.append(lb.fields_reg_line())
@@ -830,29 +1175,59 @@ def build_packet(pkt, proto_prefix, port_override, bound_ports, radar_name=None)
     lines.extend(body)
     lines.append('')
 
+    fixed_len = (total_len > 0 and fields_end == total_len)
     if magic:
-        magic_u32 = '0x' + ''.join('%02x' % x for x in magic[:4])
-        lines.append('-- Heuristic (match by header magic, port-independent)')
+        magic_hex = ''.join('%02x' % x for x in magic)
+        magic_len = len(magic)
+        lines.append('-- Match by full header magic%s (supports multi-radar coexistence)'
+                     % (' + exact length' if fixed_len else ''))
+        lines.append('local function %s_match(buf)' % proto_id)
+        if fixed_len:
+            lines.append('    if buf:len() ~= %d then return false end' % total_len)
+        else:
+            lines.append('    if buf:len() < %d then return false end' % max(magic_len, 8))
+        if magic_len == 4:
+            lines.append('    return buf(0, 4):uint() == 0x%s' % magic_hex)
+        else:
+            lines.append('    return string.lower(buf(0, %d):bytes():tohex(true)) == "%s"' % (magic_len, magic_hex))
+        lines.append('end')
         lines.append('local function %s_heuristic(buf, pinfo, tree)' % proto_id)
-        lines.append('    if buf:len() < %d then return false end' % min(total_len, 8))
-        lines.append('    if buf(0, 4):uint() ~= %s then return false end' % magic_u32)
+        lines.append('    if not %s_match(buf) then return false end' % proto_id)
         lines.append('    %s.dissector(buf, pinfo, tree)' % proto_var)
         lines.append('    return true')
         lines.append('end')
         lines.append('%s:register_heuristic("udp", %s_heuristic)' % (proto_var, proto_id))
         lines.append('')
-    if port and port not in bound_ports:
-        lines.append('DissectorTable.get("udp.port"):add(%d, %s)' % (port, proto_var))
-        lines.append('')
-        bound_ports.add(port)
-    elif port:
-        # 端口已被同类子表占用：仅靠上面注册的 heuristic 或 Wireshark "Decode As" 识别。
-        lines.append('-- (port %d already bound to another dissector; use heuristic/Decode As)' % port)
-        lines.append('')
-        port = 0
+    if port:
+        if magic:
+            # 端口兜底链式分发：先按帧头+包长校验，不匹配则透传给之前注册在同端口的插件，
+            # 实现多款速腾雷达(同用 6699/7788)或同文件多子包(DIFOP1/DIFOP2)在 Wireshark 中共存。
+            mux_id = '%s_mux' % proto_id
+            lines.append('local _udp_tbl_%s = DissectorTable.get("udp.port")' % proto_id)
+            lines.append('local _prev_%s = _udp_tbl_%s:get_dissector(%d)' % (proto_id, proto_id, port))
+            lines.append('local %s_proto = Proto("%s", "%s (Port %d)")'
+                         % (mux_id, mux_id, lua_str(proto_label), port))
+            lines.append('function %s_proto.dissector(buf, pinfo, tree)' % mux_id)
+            lines.append('    if %s_match(buf) then return %s.dissector(buf, pinfo, tree) end'
+                         % (proto_id, proto_var))
+            lines.append('    if _prev_%s then return _prev_%s:call(buf, pinfo, tree) end'
+                         % (proto_id, proto_id))
+            lines.append('    return 0')
+            lines.append('end')
+            lines.append('_udp_tbl_%s:add(%d, %s_proto)' % (proto_id, port, mux_id))
+            lines.append('')
+            bound_ports.add(port)
+        elif port not in bound_ports:
+            lines.append('DissectorTable.get("udp.port"):add(%d, %s)' % (port, proto_var))
+            lines.append('')
+            bound_ports.add(port)
+        else:
+            lines.append('-- (port %d already bound to another dissector; use heuristic/Decode As)' % port)
+            lines.append('')
+            port = 0
 
     stat = {
-        'sub': sub_name, 'fields': len([f for f in fields]),
+        'sub': sub_name, 'fields': len(fields),
         'total_len': total_len, 'magic': magic, 'port': port,
     }
     return lines, stat
@@ -880,12 +1255,13 @@ def build_norm_from_tables(tables, proto_name):
     return {'protocol': proto_name, 'packets': packets}
 
 
-def validate_norm(doc):
+def validate_norm(doc, strict=False):
     """
     规范化文档校验护栏(拦 LLM 幻觉 / 结构错误)。返回 (errors, warnings)。
-    - 结构: protocol/packets/字段必备键
-    - 长度自洽: 相邻字段 offset 连续；Σlen 与 total_len 一致(允许尾部变长 block)
-    - 字段: 若给出必须是偶数位十六进制
+    - 结构: protocol/packets/字段必备键，offset>=0、len>0
+    - 长度自洽: 严禁重叠(off < cursor)；strict=True(LLM 自愈环)时，非 block 的 offset 断档、
+      block 后带尾部却未达 total_len、magic 字节数与帧头字段 len 不符也判硬错误以触发重试。
+    - 位域/枚举合法性: bits 范围合法，enum 键可解析。
     """
     errors, warnings = [], []
     if not isinstance(doc, dict) or 'packets' not in doc:
@@ -901,21 +1277,53 @@ def validate_norm(doc):
             errors.append('%s 缺少 fields' % tag)
             continue
         mg = pkt.get('magic')
-        if mg and (len(re.sub(r'[^0-9a-fA-F]', '', str(mg))) % 2 != 0):
+        mg_clean = re.sub(r'[^0-9a-fA-F]', '', str(mg)) if mg else ''
+        if mg and (not mg_clean or len(mg_clean) % 2 != 0):
             errors.append('%s magic 非偶数位十六进制: %r' % (tag, mg))
+
+        # 核对 magic 字节数是否与帧头字段 len 一致(拦截如 8 字节帧头只抄出 7 字节的截断)
+        magic_fld = next((f for f in flds if (f.get('role') or '').lower() == 'magic'), None)
+        if mg_clean and len(mg_clean) % 2 == 0 and magic_fld and isinstance(magic_fld.get('len'), int):
+            mlen = magic_fld['len']
+            if 1 <= mlen <= 8 and len(mg_clean) // 2 != mlen:
+                msg = ('%s magic 长度 %d 字节(%s)与帧头字段 %s 的 len=%d 不符，请逐字节核对原表帧头'
+                       % (tag, len(mg_clean) // 2, mg_clean, magic_fld.get('name', '?'), mlen))
+                (errors if strict else warnings).append(msg)
+
         cursor = None
-        acc = 0
+        prev_role = ''
+        has_block_before_tail = False
+        block_seen = False
         for fi, fld in enumerate(flds):
             ftag = '%s.field[%d](%s)' % (tag, fi, fld.get('name', '?'))
             for key in ('offset', 'len'):
                 if not isinstance(fld.get(key), int):
                     errors.append('%s 缺少整数 %s' % (ftag, key))
             off, ln = fld.get('offset'), fld.get('len')
-            if isinstance(off, int) and isinstance(ln, int):
-                if cursor is not None and off != cursor:
-                    warnings.append('%s offset 不连续: 期望 %d 实得 %d' % (ftag, cursor, off))
+            role = (fld.get('role') or '').strip().lower()
+            if role == 'block':
+                block_seen = True
+            elif block_seen:
+                has_block_before_tail = True
+            if isinstance(off, int) and off < 0:
+                errors.append('%s offset 为负数: %d' % (ftag, off))
+            if isinstance(ln, int) and ln <= 0:
+                errors.append('%s len 须为正整数: %d' % (ftag, ln))
+            if isinstance(off, int) and isinstance(ln, int) and ln > 0:
+                if cursor is not None and off < cursor:
+                    errors.append('%s offset 重叠: 上一字段结束于 %d，本字段 offset=%d(重叠 %d 字节)'
+                                  % (ftag, cursor, off, cursor - off))
+                elif cursor is not None and off > cursor:
+                    gap = off - cursor
+                    msg = ('%s offset 不连续: 上一字段结束于 %d，本字段 offset=%d(缺少 %d 字节，请核对原表是否漏行或算错偏移)'
+                           % (ftag, cursor, off, gap))
+                    if strict and role != 'block' and prev_role != 'block':
+                        errors.append(msg)
+                    else:
+                        warnings.append(msg)
                 cursor = off + ln
-                acc += ln
+            prev_role = role
+
             # bits(位域)校验：结构合法且 hi/lo 落在 [0, len*8-1]。非法则报错拦截。
             bits = fld.get('bits')
             if bits is not None:
@@ -939,11 +1347,28 @@ def validate_norm(doc):
                         if lo < 0 or hi >= nbits:
                             errors.append('%s 位下标越界: [%d:%d] 超出 0..%d'
                                           % (btag, hi, lo, nbits - 1))
+
+            # enum 键合法性校验
+            enum = fld.get('enum')
+            if enum is not None:
+                if not isinstance(enum, dict):
+                    errors.append('%s enum 必须为对象' % ftag)
+                else:
+                    bare_hex = _enum_keys_are_bare_hex(enum)
+                    for ek in enum:
+                        if _parse_enum_key(ek, assume_hex=bare_hex) is None:
+                            errors.append('%s enum 键无法解析为整数/十六进制: %r' % (ftag, ek))
+
         tl = pkt.get('total_len')
         if isinstance(tl, int) and cursor is not None and cursor > tl:
             errors.append('%s 字段末尾 %d 超过 total_len %d' % (tag, cursor, tl))
         elif isinstance(tl, int) and cursor is not None and cursor < tl:
-            warnings.append('%s 字段合计 %d < total_len %d(可能有变长/尾部 block)' % (tag, cursor, tl))
+            shortfall = tl - cursor
+            if strict and has_block_before_tail:
+                errors.append('%s 字段末尾 %d 小于包总长 %d(差 %d 字节)，请核对点云 block 总长度(是否漏乘块数)及尾部字段 offset'
+                              % (tag, cursor, tl, shortfall))
+            else:
+                warnings.append('%s 字段合计 %d < total_len %d(可能有变长/尾部 block)' % (tag, cursor, tl))
     return (errors, warnings)
 
 
@@ -953,23 +1378,46 @@ def load_norm(path):
         return json.load(f)
 
 
+def autofix_magic(doc):
+    """确定性核对/修正 magic：统一十六进制格式，并用帧头字段 desc 反查防模型漏抄字节。"""
+    fixes = []
+    for pkt in doc.get('packets', []):
+        pname = pkt.get('name', '?')
+        flds = pkt.get('fields') or []
+        raw_mg = pkt.get('magic')
+        if raw_mg:
+            clean = re.sub(r'[^0-9a-fA-F]', '', str(raw_mg)).lower()
+            if clean != raw_mg:
+                pkt['magic'] = clean or None
+        magic_fld = next((f for f in flds if (f.get('role') or '').lower() == 'magic'), None)
+        if magic_fld and isinstance(magic_fld.get('len'), int):
+            mlen = magic_fld['len']
+            cur = pkt.get('magic') or ''
+            desc_bytes = _parse_magic_from_text(magic_fld.get('desc', '') or '')
+            if desc_bytes and len(desc_bytes) == mlen:
+                desc_hex = ''.join('%02x' % x for x in desc_bytes)
+                if cur.lower() != desc_hex:
+                    fixes.append('%s: magic %r → %r(按帧头说明精确提取)' % (pname, cur or None, desc_hex))
+                    pkt['magic'] = desc_hex
+    return fixes
+
+
 def autofix_norm(doc):
     """
     自动修复护栏级别可确定性纠正的问题，无需人工/外力介入。返回修复说明列表 fixes。
 
-    覆盖场景(仅动 role=='block' 字段，绝不改其它字段的数值)：
-      1. block 起点错位：用「前一字段结尾」前向传播修正每个字段的 offset。
-      2. 合并块长度错误：一段连续 block 的最后一个 block，其长度补齐到
-         紧随其后的「非 block 字段起点」(或 total_len)，把中间空洞/重叠吸收掉。
-
-    设计原则(保证安全、只在可唯一确定时才改)：
-      - 非 block 字段(normal/magic/timestamp/reserved)的 offset 视为可信锚点，绝不改。
-      - block 的精确边界完全由相邻确定性字段决定：起点=前一字段结尾；
-        一段 block 里除最后一个外，保留各自给定长度(如等长点云块)，
-        仅让最后一个 block 伸缩去填满到下一个可信锚点。
-      - 因此无需读原表、无需再调 LLM，即可唯一地反推正确 offset/len。
+    覆盖场景(只在数学上可唯一确定时才改，绝不掩盖漏行)：
+      0. magic 确定性核对(帧头 desc 与 packet.magic 对齐)。
+      1. 纯累加算术漂移：若所有字段 len 均为正且 Σlen == total_len(无漏行)，
+         直接按 len 累加纠正模型算错的 offset(如 94+384 算成 378)。
+      2. block 起点/终点边界对齐：前向对齐前一字段结尾、末块长度补齐到下一锚点。
+      3. 单 block + 尾部总长缺口：若尾部字段紧贴 block 且 (total_len - tail_len - block_off)
+         恰好是原 block 长度的整数倍(模型只写了单块字节数漏乘块数)，自动展开并平移尾部。
+      4. total_len 回填与 block_size 推断。
     """
     fixes = []
+    fixes.extend(autofix_magic(doc))
+
     for pkt in doc.get('packets', []):
         flds = pkt.get('fields')
         if not isinstance(flds, list) or not flds:
@@ -977,7 +1425,21 @@ def autofix_norm(doc):
         tl = pkt.get('total_len')
         pname = pkt.get('name', '?')
 
-        # 第一遍：前向传播修正 block 的起点(offset)。非 block 字段的 offset 是可信锚点。
+        # 1) 纯累加漂移修复：仅当全部 len>0 且 Σlen == total_len(确认无漏行)时重算 offset
+        if isinstance(tl, int) and all(isinstance(f.get('len'), int) and f['len'] > 0 for f in flds):
+            if sum(f['len'] for f in flds) == tl:
+                cursor = 0
+                drifted = 0
+                for f in flds:
+                    if f.get('offset') != cursor:
+                        f['offset'] = cursor
+                        drifted += 1
+                    cursor += f['len']
+                if drifted:
+                    fixes.append('%s: Σlen(%d)==total_len，已按长度累加修正 %d 处 offset 算术漂移'
+                                 % (pname, tl, drifted))
+
+        # 2) 前向传播修正 block 的起点(offset)。非 block 字段的 offset 视为可信锚点。
         cursor = None
         for fld in flds:
             off, ln = fld.get('offset'), fld.get('len')
@@ -990,11 +1452,10 @@ def autofix_norm(doc):
                 fld['offset'] = off = cursor
             cursor = off + ln
 
-        # 第二遍：一段连续 block 的最后一个，长度补齐到其后第一个"非 block 字段起点"(或 total_len)。
+        # 3) 一段连续 block 的最后一个，长度补齐到其后第一个"非 block 字段起点"(或 total_len)。
         for fi, fld in enumerate(flds):
             if fld.get('role') != 'block':
                 continue
-            # 只处理"块段的末尾"：下一个字段不是 block(或已到末尾)。
             if fi + 1 < len(flds) and flds[fi + 1].get('role') == 'block':
                 continue
             off, ln = fld.get('offset'), fld.get('len')
@@ -1011,6 +1472,118 @@ def autofix_norm(doc):
                 fixes.append('%s.%s: block 长度 %d → %d(补齐到下一边界 %d)'
                              % (pname, fld.get('name', '?'), ln, anchor - off, anchor))
                 fld['len'] = anchor - off
+
+        # 4) 单 block + 尾部字段但末尾 < total_len：检查是否漏乘块数(精确整倍数)
+        block_idxs = [i for i, f in enumerate(flds) if (f.get('role') or '').lower() == 'block']
+        if len(block_idxs) == 1 and isinstance(tl, int):
+            bi = block_idxs[0]
+            if bi + 1 < len(flds):
+                bf = flds[bi]
+                boff, blen = bf.get('offset'), bf.get('len')
+                tail = flds[bi + 1:]
+                if (isinstance(boff, int) and isinstance(blen, int) and blen > 0
+                        and all(isinstance(t.get('offset'), int) and isinstance(t.get('len'), int) and t['len'] > 0 for t in tail)):
+                    # 检查尾部字段是否紧贴原 block 连续排列
+                    tc = boff + blen
+                    tail_contig = True
+                    for t in tail:
+                        if t['offset'] != tc:
+                            tail_contig = False
+                            break
+                        tc += t['len']
+                    tail_len = sum(t['len'] for t in tail)
+                    target_blen = tl - boff - tail_len
+                    if tail_contig and tc < tl and target_blen > blen and target_blen % blen == 0:
+                        mult = target_blen // blen
+                        delta = target_blen - blen
+                        bf['len'] = target_blen
+                        if not bf.get('block_size'):
+                            bf['block_size'] = blen
+                        for t in tail:
+                            t['offset'] += delta
+                        fixes.append('%s.%s: block 长度 %d → %d(%d×%d)，尾部 %d 个字段同步后移 +%d 字节'
+                                     % (pname, bf.get('name', '?'), blen, target_blen,
+                                        mult, blen, len(tail), delta))
+
+    fixes.extend(reconcile_total_len(doc))
+    fixes.extend(infer_block_size(doc))
+    return fixes
+
+
+def enrich_and_sanitize_norm(doc):
+    """确定性语义补全与清洗：兜底轻量模型漏填 bits/enum/formula、选错有符号/进制、伪枚举等问题。"""
+    fixes = []
+    for pkt in doc.get('packets', []):
+        pname = pkt.get('name', '?')
+        for fld in pkt.get('fields', []):
+            name = fld.get('name', '') or ''
+            desc = fld.get('desc', '') or ''
+            ln = fld.get('len')
+            if not isinstance(ln, int) or ln <= 0:
+                continue
+            role = (fld.get('role') or 'normal').strip().lower()
+            fld['role'] = role
+            ftype = (fld.get('type') or '').strip().lower()
+
+            # 1) 有符号 / 无符号防错：带负偏移换算(如 offset:-80 / Data-80)而未标 signed 的温度实为无符号字节
+            if role == 'normal' and ln in (1, 2, 4):
+                formula_txt = str(fld.get('formula') or '')
+                combined = '%s %s' % (desc, formula_txt)
+                explicit_signed = bool(re.search(r'(?<![a-z])signed\b|有符号|补码', combined, re.I))
+                explicit_unsigned = bool(re.search(r'\bunsigned\b|无符号', combined, re.I))
+                has_neg_offset = bool(re.search(r'offset\s*[:：=]\s*-\s*\d+|-\s*(?:40|50|80|100|273)\b|0\s*代表\s*-\s*\d+', combined, re.I))
+                if ftype == 'int' and (explicit_unsigned or (has_neg_offset and not explicit_signed)):
+                    fld['type'] = ftype = 'uint'
+                    fixes.append('%s.%s: type int → uint(含负偏移/无符号说明)' % (pname, name))
+                elif ftype == 'uint' and explicit_signed and not explicit_unsigned:
+                    fld['type'] = ftype = 'int'
+                    fixes.append('%s.%s: type uint → int(明确声明有符号)' % (pname, name))
+
+            if role != 'normal':
+                continue
+
+            # 2) 位域确定性兜底：模型漏填 bits 时从 desc 提取，避免降级成错乱枚举
+            if ln in (1, 2, 4) and ftype in ('uint', 'int', '') and not fld.get('bits') and _has_bitfield_syntax(desc):
+                extracted_bits = parse_bits(desc, ln)
+                if extracted_bits:
+                    fld['bits'] = extracted_bits
+                    fld.pop('enum', None)
+                    fixes.append('%s.%s: 从说明补全 %d 个位域(bits)' % (pname, name, len(extracted_bits)))
+
+            # 3) 枚举清洗与兜底：修正无 0x 的十六进制键、过滤伪默认值枚举、补全模型漏掉的枚举
+            if ln in (1, 2, 4) and ftype in ('uint', '') and not fld.get('bits'):
+                if isinstance(fld.get('enum'), dict) and fld['enum']:
+                    orig_enum = fld['enum']
+                    clean_e = _sanitize_enum(orig_enum, name, desc, ln)
+                    if clean_e is None:
+                        fld.pop('enum', None)
+                        fixes.append('%s.%s: 移除无效/默认值伪枚举' % (pname, name))
+                    elif clean_e != orig_enum:
+                        fld['enum'] = clean_e
+                        fixes.append('%s.%s: 规范化枚举键/标签(%d 项)' % (pname, name, len(clean_e)))
+                elif not _has_bitfield_syntax(desc):
+                    parsed_e = _sanitize_enum(parse_enum(desc), name, desc, ln)
+                    if parsed_e:
+                        fld['enum'] = parsed_e
+                        fixes.append('%s.%s: 从说明补全枚举(%d 项)' % (pname, name, len(parsed_e)))
+
+            # 4) 换算公式/单位兜底
+            if not fld.get('formula') and desc:
+                fm = parse_formula(desc)
+                if fm:
+                    fld['formula'] = fm
+                    fixes.append('%s.%s: 从说明补全换算/单位 [%s]' % (pname, name, fm))
+
+            # 5) 进制裁决回填到 JSON(便于人工审阅和手改覆盖)
+            if ln in (1, 2, 4) and ftype in ('uint', 'int') and not fld.get('bits') and not _is_rawhex(name, ln):
+                resolved = resolve_base(name, ln, desc, fld, signed=(ftype == 'int'))
+                want_base = 'hex' if resolved == 'base.HEX' else 'dec'
+                if fld.get('base') != want_base:
+                    fld['base'] = want_base
+
+            # 6) 小端标识回填
+            if not fld.get('endian') and _is_little_endian(desc, fld):
+                fld['endian'] = 'le'
     return fixes
 
 
@@ -1018,8 +1591,8 @@ def infer_block_size(doc):
     """确定性兜底：为缺 block_size 的 block 字段，从字段名/说明里推断单块字节数。
 
     不依赖 LLM——LLM 常漏填 block_size 导致点云区又被合并成一个大块。
-    这里从 desc/name 里正则提取块结构描述(如“每块47字节”“共22个块”“Block×32”)，
-    在能唯一确定且能整除时补上 block_size。返回修复说明列表。
+    这里从 desc/name 里正则提取块结构描述(如“每块47字节”“共22个块”“Block×32”“block 12(100bytes)”)，
+    在能唯一确定且能整除(或仅有<=16字节尾部)时补上 block_size。返回修复说明列表。
     """
     fixes = []
     for pkt in doc.get('packets', []):
@@ -1034,11 +1607,20 @@ def infer_block_size(doc):
                 continue
             text = '%s %s' % (fld.get('name', ''), fld.get('desc', ''))
             bsz = None
+            allow_rem = False
+            # 0) "Data block 12(100bytes)" 形式(含块数与单块字节数，允许少量尾部字节)
+            mb = re.search(r'(?:block|数据块)\s*(\d+)\s*[（(]\s*(\d+)\s*(?:bytes?|字节)\s*[)）]', text, re.I)
+            if mb:
+                cnt, sz = int(mb.group(1)), int(mb.group(2))
+                if cnt > 1 and sz >= 2 and cnt * sz <= ln and (ln - cnt * sz) <= 16:
+                    bsz = sz
+                    allow_rem = True
             # 1) 直接给出单块字节数：“每块47字节 / 每个块 47 Byte / 单块47B / 块大小47”
-            m = re.search(r'(?:每个?块|每个?数据块|单块|块大小|每包|每帧块)\s*[:：]?\s*(\d+)\s*(?:字节|byte|bytes|b)\b',
-                          text, re.I)
-            if m:
-                bsz = int(m.group(1))
+            if bsz is None:
+                m = re.search(r'(?:每个?块|每个?数据块|单块|块大小|每包|每帧块)\s*[:：]?\s*(\d+)\s*(?:字节|byte|bytes|b)\b',
+                              text, re.I)
+                if m:
+                    bsz = int(m.group(1))
             # 2) 给出块数：“共22个块 / 22个数据块 / ×32 / x 32 blocks”——用总长/块数
             if bsz is None:
                 mc = re.search(r'(?:共|×|x|\*)\s*(\d+)\s*(?:个)?\s*(?:块|数据块|block)', text, re.I)
@@ -1049,8 +1631,8 @@ def infer_block_size(doc):
                     cnt = int(mc.group(1))
                     if cnt > 0 and ln % cnt == 0:
                         bsz = ln // cnt
-            # 采纳条件：能整除、块数>1、单块不至于过小(排除误判)。
-            if bsz and bsz > 0 and ln % bsz == 0 and ln // bsz > 1 and bsz >= 2:
+            # 采纳条件：块数>1、单块>=2，且整除(或显式声明 N(M bytes) 仅剩少量尾部)。
+            if bsz and bsz >= 2 and ln // bsz > 1 and (allow_rem or ln % bsz == 0):
                 fld['block_size'] = bsz
                 fixes.append('%s.%s: 推断 block_size=%d(%d 字节 / %d 块)'
                              % (pkt.get('name', '?'), fld.get('name', '?'),
@@ -1103,7 +1685,8 @@ def render_lua(doc, output, port):
         print('  [autofix]', fx, flush=True)
     packets = doc.get('packets', [])
     multi = len(packets) > 1
-    prefix = slugify(proto_name) if multi else ''
+    # 单包协议同样加协议名前缀，防止多款单包 DIFOP 插件在 Wireshark 中 Proto 重名冲突。
+    prefix = slugify(proto_name)
 
     out = []
     out.append('-- ============================================================')
@@ -1132,7 +1715,7 @@ def render_lua(doc, output, port):
     radar_name = _radar_name_from_proto(proto_name)
     for pkt in packets:
         port_override = port if not multi else 0
-        result = build_packet(pkt, prefix, port_override, bound_ports, radar_name)
+        result = build_packet(pkt, prefix, port_override, bound_ports, radar_name, proto_name)
         if result is None:
             print('跳过(无字段):', pkt.get('name'))
             continue
@@ -1180,12 +1763,12 @@ def generate(input_path, output, proto_name, port, llm_mode='auto', norm_out=Non
                 doc = normalize_with_llm(input_path, tables, proto_name)
 
     print('正在检查并修正字段边界…', flush=True)
-    fixes = autofix_norm(doc)
+    fixes = autofix_norm(doc) + enrich_and_sanitize_norm(doc)
     for fx in fixes:
         print('  [autofix]', fx)
 
     print('正在核对字段是否完整、有无冲突…', flush=True)
-    errors, warnings = validate_norm(doc)
+    errors, warnings = validate_norm(doc, strict=False)
     for w in warnings:
         print('  [warn]', w)
     if errors:
@@ -1240,6 +1823,8 @@ _LLM_SYSTEM_PROMPT = """你是雷达通信协议解析专家。任务：把用�
           "desc": "原始说明(可空)",
           "role": "magic|timestamp|reserved|block|version|normal 之一",
           "type": "uint|int|float|ipv4|ether|bytes 之一",
+          "base": "hex|dec(可选，仅无符号整型；CRC/ID/故障码/协议版本/0x枚举填hex，端口/计数/温度/电压/转速/角度填dec)",
+          "endian": "be|le(可选，默认be大端；仅当表格明确注明小端/little-endian时填le)",
           "enum": {"键":"含义"} 或省略,
           "bits": [ {"hi":整数, "lo":整数, "zh":"该位域中文名", "enum":{"键":"含义"} 或省略} ] 或省略,
           "formula": "该字段的换算公式原文(如 电压=Data/100 V)，无则省略",
@@ -1251,35 +1836,49 @@ _LLM_SYSTEM_PROMPT = """你是雷达通信协议解析专家。任务：把用�
 }
 
 # 转换规则（务必遵守）
-1. 只处理“协议报文”sheet(MSOP/DIFOP 及其变体)。忽略“版本记录/CONTENT/目录/修订历史”等非协议 sheet。
-2. 一个 MSOP 报文即使表格里分成 Header / Data / Tail 多段，也要合并成【一个】packet。点云数据部分用一个 role="block" 字段整体表示(name 如 data_block，len 取该段总字节数)，不要逐点展开。若表格说明点云区是由「N 个等长小块」重复构成(如“每个数据块 47 字节，共 22 个块”或“Block×N，每块 M 字节”)，务必把单块字节数填入该 block 字段的 block_size(如 47)，插件会据此按块展开。
+1. 只处理“协议报文”sheet(MSOP/DIFOP 及其变体)。若当前 sheet 是“版本记录/CONTENT/目录/修订历史”等非协议表，返回 {"protocol":"...","packets":[]}。
+2. 一个 MSOP 报文即使表格里分成 Header / Data / Tail 多段，也要合并成【一个】packet。点云数据部分用一个 role="block" 字段整体表示(name 如 data_block，len 取该段总字节数——注意乘以块数，不可只填单块字节数)，不要逐点展开。若表格说明点云区是由「N 个等长小块」重复构成(如“每个数据块 47 字节，共 22 个块”或“Block×N，每块 M 字节”)，务必把单块字节数填入 block_size(如 47)，len 填 N×M。
 3. 一个 sheet 内若含多张相互独立的报文子表(例如两张不同长度的 DIFOP，各自带独立表头/段标题)，拆成【多个】packet，name 用其段标题(如 DIFOP_1、DIFOP_2)。每个 packet 的 total_len 必须等于【它自己】字段的实际末尾(最后一个字段 offset+len)，绝不可套用别的子表的长度；不同子表的字段不能混进同一个 packet。
-4. offset：表格有偏移列就用它；没有就从 0 开始按 len 累加。字段必须按 offset 升序、连续、不重叠、不越界(末尾<=total_len；尾部变长 block 可使 Σlen 接近 total_len)。
+4. offset 与 len 严格核对：表格有偏移列就对照核验，无偏移列则从 0 起严格累加(下一字段 offset == 上一字段 offset + len)，绝不跳号、不重叠、不漏行(包括每一行预留/Reserved 字节)。
 5. role 判定：
-   - 帧头/同步字 → magic，并把字段填到 packet.magic。
+   - 帧头/同步字 → magic，并把完整十六进制字节填到 packet.magic(字节数必须等于帧头字段 len)。
    - 名字或说明含 timestamp/时间戳、且>=8字节 → timestamp。
    - 名字含 REV/预留/保留 → reserved。
    - 点云数据块/大段重复数据(通常>=64字节) → block。
    - 名字含“版本号/版本/version”的多字节字段(如 PL版本号/PS版本号/AL版本号/软件版本号，通常2~8字节) → version。这类字段插件会原样按十六进制串展示(如 b0900465)，不做数值换算、不加分隔符。
    - 其余 → normal。
-6. type 判定：IP地址→ipv4；MAC→ether；名字像角度/坐标(pitch/yaw/x/y/z/q_*)的4字节→float；1/2/4字节整数→uint(有符号写int)；其它→bytes。
-7. enum：当说明里给出“键:含义”映射(如 “1:48线 2:96线” 或 “0:off 1:on”)时【必须】填入 enum(键为字符串)。凡是回波模式、时间同步方式/状态、工作模式、雷达型号等“取值→含义”类字段都要填 enum，不可省略。仅整型字段可带 enum。纯粹的字节位置说明(如 “16:0(dist);1(Hist)”)不是枚举，忽略。此外，无论是否成功填了 enum，都要把这些取值含义的原文一并保留在该字段的 desc 里(如 “0:GPS 1:PTP-E2E …”)，作为兜底。
+6. type 与 base(进制) 判定：
+   - IP地址→ipv4；MAC→ether；名字像角度/坐标(pitch/yaw/x/y/z/q_*)的4字节→float；1/2/4字节整数→uint(仅当明确标注有符号/signed/补码时写 int；带负偏移换算如 offset:-80 / Data-80 的原始字节是无符号 uint)；其它→bytes。
+   - base：CRC/DataId/故障码/错误码/状态码/逻辑地址/协议版本/雷达类型/0x 开头枚举 → "hex"；端口/计数/长度/温度/电压/电流/转速/角度/时间 → "dec"。有符号 int 只能用 dec。
+7. enum 与 desc：
+   - 当说明给出离散“取值→含义”映射(如 “0x00:双回波 0x04:最强回波” 或 “0-未同步 1-已同步”)时【必须】填入 enum；十六进制键必须带 "0x" 前缀(如 "0x0A"，不要写 "A")。
+   - 不要把端口/帧率/计数等数值字段的单个“默认值说明”(如“默认端口6699”)写成 enum。
+   - 纯粹的字节位置说明(如 “16:0(dist);1(Hist)”、“byte0-1: ...”)不是枚举，忽略。
+   - 只要原表该行有说明/备注(含单位、公式、枚举、位域、帧头、默认值)，务必保留简洁原文在 desc 中，不要留空！
 8. zh 必填：把英文/缩写字段名翻成简洁中文(如 lidar_type→雷达类型, temperature→温度, motor_speed→电机转速)。已是中文则原样。
-9. magic 只保留十六进制数字(去掉 0x、空格、下划线)，如 "0xA5 0xFF 0x00 0x5A" → "a5ff005a"。
+9. magic 只保留十六进制数字(去掉 0x、空格、下划线)，如 "0xA5 0xFF 0x00 0x5A" → "a5ff005a"，并逐字节核对长度与帧头 len 一致。
 10. 数值一律用整数类型，不要字符串包裹数字。只输出一个 JSON 对象。
-11. bits(位域展开，DIFOP 状态字/故障码/使能标志尤其常见)：当整型字段(type=uint/int, len<=4)的说明按“位”给出含义时，把每个位/位段填入 bits 数组：
+11. bits(位域展开，DIFOP 状态字/故障码/使能标志尤其常见)：当整型字段(type=uint/int, len<=4)的说明按“位”给出含义时，把每个有效位/位段填入 bits 数组(跳过 Reserved/预留位)：
     - 识别写法：“bit0:电机故障 bit1:激光故障”、“b7~b4:通道号”、“[7:4]:xxx [3:0]:yyy”、“第0位:xxx 第1~2位:yyy”等。
     - hi/lo 为该位段的高/低位下标(单个位则 hi==lo)，下标以 0 为最低位；范围须落在 [0, len*8-1] 内。
-    - 每个位域给简洁中文 zh；若该位段还带取值含义(如 “0:正常 1:故障”)则填该位域自己的 enum。
-    - 单个 bit 若仅是开关(如 “1:故障/0:正常”)也可省略 enum，只给 zh。
-    - bits 与字段级 enum 互斥：给了 bits 就不要再给整字段 enum。纯字节位置说明(如 “16:0(dist);1(Hist)”)不是位域，忽略。
-12. formula(换算公式，电压/电流/温度/转速等监控量尤其常见)：当字段说明里给出把原始寄存器值换算成物理量的公式(如 “电压=Data/100 V”、“电流值=Data*0.01A”、“温度=Data-40 ℃”、“单位:0.01V”)时，把该公式原文提取为 formula 字符串(尽量精简、保留单位)。仅作展示用，不要在 JSON 里替用户计算。无换算说明则省略该键。"""
+    - 每个位域给简洁中文 zh；若该位段还带取值含义(如 “0b0:正常 0b1:故障”)则填该位域自己的 enum(键写 "0"/"1")。
+    - bits 与字段级 enum 互斥：给了 bits 就不要再给整字段 enum。
+12. formula(换算公式，电压/电流/温度/转速等监控量尤其常见)：当字段说明里给出把原始寄存器值换算成物理量的公式或精度单位(如 “电压=Data/100 V”、“factor:1, offset:-80, Unit:°C”、“单位:1mV”)时，提取精简原文填入 formula。无换算说明则省略该键。"""
 
 _LLM_USER_TMPL = """协议名：{proto}
 
-以下是协议表格的纯文本(r=行号, c=列号, 空单元格已省略)。请按规则转换为 JSON：
+以下是协议表格的纯文本(r=行号, c=列号, 空单元格已省略, 同单元格换行以 ; 分隔)。请按规则转换为 JSON：
 
 {tables}"""
+
+
+_NON_PROTO_SHEET_RE = re.compile(
+    r'版本|修订|变更|目录|封面|概览|history|revision|changelog|content|index|cover|readme|overview', re.I)
+
+
+def _is_non_protocol_sheet(sheet_name):
+    """按 sheet 名过滤目录/修订记录等非协议页，减少轻量模型上下文干扰。"""
+    return bool(sheet_name and _NON_PROTO_SHEET_RE.search(str(sheet_name)))
 
 
 def _llm_chat(client, messages):
@@ -1309,21 +1908,9 @@ def _llm_chat(client, messages):
     return ''
 
 
-def normalize_with_llm(input_path, tables, proto_name):
-    """
-    LLM 规范化层：调用大模型(OpenAI 兼容)把任意表格转成规范化文档。
-    - key 从环境变量 LIDAR_LLM_KEY 读取(不内置)；base_url/model 见 _LLM_*(亦可用环境变量覆盖)。
-    - 输出严格 JSON(本项目 Schema)，经 validate_norm 护栏校验；不过则把错误回填令模型自修正，最多重试 _LLM_MAX_RETRY 次。
-    """
-    try:
-        from openai import OpenAI
-    except ImportError:
-        raise SystemExit('需要 openai 库：pip install openai')
-
-    api_key = os.environ.get('LIDAR_LLM_KEY') or _LLM_DEFAULT_KEY
-    client = OpenAI(api_key=api_key, base_url=_LLM_BASE_URL)
-
-    table_text = _tables_to_text(tables)
+def _normalize_sheet_with_llm(client, sheet_name, rows, proto_name, allow_empty=False):
+    """按单个 sheet 调用 LLM 规范化 + 确定性修复 + 严格护栏校验，显著降低轻量模型长表漂移/漏字段概率。"""
+    table_text = _tables_to_text([(sheet_name, rows)])
     user_msg = _LLM_USER_TMPL.format(proto=proto_name, tables=table_text)
     messages = [
         {'role': 'system', 'content': _LLM_SYSTEM_PROMPT},
@@ -1332,7 +1919,7 @@ def normalize_with_llm(input_path, tables, proto_name):
 
     last_err = None
     for attempt in range(1, _LLM_MAX_RETRY + 1):
-        print('正在用 AI 读懂协议表(第 %d 次尝试)…' % attempt, flush=True)
+        print('正在用 AI 读懂协议表 [%s](第 %d 次尝试)…' % (sheet_name, attempt), flush=True)
         content = _llm_chat(client, messages)
         print('  正在整理 AI 返回的字段…', flush=True)
         doc = _extract_json(content)
@@ -1344,28 +1931,74 @@ def normalize_with_llm(input_path, tables, proto_name):
             continue
         if not doc.get('protocol'):
             doc['protocol'] = proto_name
-        # 先做确定性修复(block 边界 + total_len 回填)，把「字段末尾超过
-        # total_len」这类布局自洽、仅 total_len 填错的问题就地消解，避免
-        # 无谓重试直至耗尽次数。
-        for fx in autofix_norm(doc):
-            print('  [autofix]', fx)
-        for fx in reconcile_total_len(doc):
-            print('  [autofix]', fx)
-        errors, warnings = validate_norm(doc)
+        # 若多 sheet 场景中本页确为非协议说明页，允许返回空 packets 并跳过
+        if allow_empty and isinstance(doc.get('packets'), list) and not doc['packets']:
+            print('  [跳过非协议页]', sheet_name, flush=True)
+            return []
+        for fx in autofix_norm(doc) + enrich_and_sanitize_norm(doc):
+            print('  [autofix]', fx, flush=True)
+        errors, warnings = validate_norm(doc, strict=True)
         for w in warnings:
-            print('  [warn]', w)
+            print('  [warn]', w, flush=True)
         if not errors:
-            return doc
+            return doc.get('packets', [])
         last_err = '; '.join(errors[:8])
         messages.append({'role': 'assistant', 'content': content})
         messages.append({'role': 'user',
-                         'content': '你输出的 JSON 校验未通过，请修正以下问题后重新输出完整 JSON：\n- '
+                         'content': '你输出的 JSON 校验未通过，请逐条核对原表修正以下问题后重新输出完整 JSON：\n- '
                                     + '\n- '.join(errors[:12])})
-    raise SystemExit('LLM 规范化多次校验失败，最后错误：%s' % last_err)
+    raise SystemExit('LLM 规范化 [%s] 多次校验失败，最后错误：%s' % (sheet_name, last_err))
+
+
+def normalize_with_llm(input_path, tables, proto_name):
+    """
+    LLM 规范化层：按 sheet 拆分调用轻量模型把任意表格转成规范化文档，
+    每个 sheet 独立经过确定性修复、语义兜底与严格护栏自愈，最后合并。
+    """
+    try:
+        from openai import OpenAI
+    except ImportError:
+        raise SystemExit('需要 openai 库：pip install openai')
+
+    api_key = os.environ.get('LIDAR_LLM_KEY') or _LLM_DEFAULT_KEY
+    client = OpenAI(api_key=api_key, base_url=_LLM_BASE_URL)
+
+    # 先按 sheet 名过滤目录/修订记录页(若全被过滤则保留原列表)
+    proto_tables = [(sn, rows) for sn, rows in tables if not _is_non_protocol_sheet(sn)]
+    if not proto_tables:
+        proto_tables = list(tables)
+
+    # 忽略几乎为空的 sheet
+    non_empty = []
+    for sn, rows in proto_tables:
+        filled = sum(1 for r in rows if any(c is not None and str(c).strip() for c in r))
+        if filled >= 3:
+            non_empty.append((sn, rows))
+    if not non_empty:
+        non_empty = proto_tables
+
+    all_packets = []
+    seen_names = {}
+    multi_sheet = len(non_empty) > 1
+    for sn, rows in non_empty:
+        pkts = _normalize_sheet_with_llm(client, sn, rows, proto_name, allow_empty=multi_sheet)
+        for p in pkts:
+            pname = str(p.get('name') or sn).strip()
+            if pname in seen_names:
+                seen_names[pname] += 1
+                p['name'] = '%s_%d' % (pname, seen_names[pname])
+            else:
+                seen_names[pname] = 1
+                p['name'] = pname
+            all_packets.append(p)
+
+    if not all_packets:
+        raise SystemExit('LLM 规范化未从任何 sheet 中提取到有效协议包。')
+    return {'protocol': proto_name, 'packets': all_packets}
 
 
 def _tables_to_text(tables):
-    """把 [(sheet, rows)] 序列化为紧凑文本(带行号/列号)喂给模型。空单元格省略。"""
+    """把 [(sheet, rows)] 序列化为紧凑文本(带行号/列号)喂给模型。空单元格省略，换行以 ; 分隔防与除号混淆。"""
     parts = []
     for sheet_name, rows in tables:
         parts.append('### SHEET: %s' % sheet_name)
@@ -1376,7 +2009,8 @@ def _tables_to_text(tables):
                     continue
                 s = str(c).strip()
                 if s:
-                    cells.append('c%d=%s' % (ci, s.replace('\n', ' / ')))
+                    s_clean = re.sub(r'\s*[\r\n]+\s*', ' ; ', s)
+                    cells.append('c%d=%s' % (ci, s_clean))
             if cells:
                 parts.append('r%d | %s' % (ri, ' | '.join(cells)))
     return '\n'.join(parts)
